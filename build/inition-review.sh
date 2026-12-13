@@ -42,7 +42,7 @@ F2B_FINDTIME=600                       # 查找窗口（秒）
 F2B_BANTIME=-1                         # 封禁时长（-1=永久）
 F2B_WHITELIST="127.0.0.1/8 ::1"       # 默认白名单
 F2B_WHITELIST_FILE="/etc/fail2ban/whitelist.local"  # 额外白名单文件路径
-F2B_BANACTION="nftables-multiport"     # 封禁方式：nftables-multiport(默认,单条 inet 规则同时封 IPv4+IPv6)|iptables-multiport(仅 IPv4)|iptables-allports
+F2B_BANACTION="nftables"     # 封禁方式：nftables（默认，使用独立的 IPv4 / IPv6 集合）|iptables-multiport(仅 IPv4)|iptables-allports
 F2B_JAILS_EXTRA=()                     # [F8] 额外启用的 jail（可加: nginx-http-auth postfix recidive）；默认留空，仅在安装对应服务后再填入
 
 # --- 恶意网段封禁 ---
@@ -52,18 +52,13 @@ BAD_SUBNET_THRESHOLD=10                # 超过此次数失败登录的 /24 网�
 BASIC_TOOLS_APT=(btop net-tools curl wget mtr-tiny traceroute)  # [Q7] 改为数组，避免分词歧义
 BASIC_TOOLS_YUM=(btop net-tools curl wget mtr traceroute)
 
-# --- 自定义二进制工具 [name]=url ---
+# --- 自定义二进制工具（随项目发布） ---
 CUSTOM_TOOL_NAMES=("bandwhich" "tcping")
-CUSTOM_TOOL_URLS=(
-    "https://dl.lierye.shop/BAK/bandwhich"
-    "https://dl.lierye.shop/Tools/tcping"
+CUSTOM_TOOL_SHA256=(
+    cc64d0a37e599f52b08572c472429cbc37d10a32d4bf6ece72cd48cac58dc857
+    6c60ec7b6a067d178c28badc99a2bfebc999db8a0e6b9b6d81768d563cdde5bb
 )
 CUSTOM_TOOLS_DIR="/usr/local/bin"
-
-# --- 外部脚本 ---
-EXTERNAL_SCRIPT_URL="https://dl.lierye.shop/Tools/Linux_tools.sh"
-EXTERNAL_SCRIPT_SHA256=""              # 留空跳过校验；填入哈希值则启用完整性校验
-EXTERNAL_SCRIPT_MAX_RETRIES=3
 
 # --- 日志配置 ---
 LOG_FILE="/var/log/inition.log"
@@ -90,7 +85,7 @@ MOD_RSYSLOG=true
 MOD_FIREWALL=true
 MOD_IPV6_FIREWALL=true
 MOD_FAIL2BAN=true
-MOD_EXTERNAL_SCRIPT=true
+MOD_EXTERNAL_SCRIPT=false
 MOD_SYSCTL=true
 MOD_SWAP=true
 MOD_TIMEZONE=true
@@ -288,7 +283,7 @@ cleanup_backup() {
 check_network() {
     log_step "检测网络连通性..."
 
-    local test_urls=("https://dl.lierye.shop" "https://www.baidu.com" "https://www.google.com")
+    local test_urls=("https://deb.debian.org" "https://raw.githubusercontent.com")
 
     for url in "${test_urls[@]}"; do
         if curl -fsSL --connect-timeout 5 --max-time 10 -o /dev/null "$url" 2>/dev/null; then
@@ -306,7 +301,7 @@ check_network() {
     # [F9] 最小化镜像可能既无 curl/wget 也无 ping（本脚本会稍后安装它们），改用 DNS 解析检测
     if ! command -v curl &>/dev/null && ! command -v wget &>/dev/null; then
         log_warn "未安装 curl/wget，改用 DNS 解析检测网络..."
-        if getent hosts "deb.debian.org" &>/dev/null || getent hosts "dl.lierye.shop" &>/dev/null; then
+        if getent hosts "deb.debian.org" &>/dev/null || getent hosts "raw.githubusercontent.com" &>/dev/null; then
             log_info "DNS 解析正常，继续执行（安装基础工具后网络能力会自动恢复）"
             return 0
         fi
@@ -318,51 +313,20 @@ check_network() {
 }
 
 # ═══════════════════════════════════════════════════════════════
-# [A2] 通用二进制文件下载安装函数（消除重复代码）
+# [A2] 内置二进制安装与完整性校验
 # ═══════════════════════════════════════════════════════════════
-download_and_install_binary() {
-    local name="$1"
-    local url="$2"
-    local dest="${3:-$CUSTOM_TOOLS_DIR}"
-
-    log_info "下载并安装 ${name}..."
-
-    # 检查是否已安装 [C3]
-    if command -v "$name" &>/dev/null; then
-        log_info "✓ ${name} 已安装，跳过"
+install_bundled_binary() {
+    local name="$1" source="$2" expected="$3" actual
+    if command -v "$name" >/dev/null; then
+        log_info "$name 已安装，跳过"
         return 0
     fi
-
-    # [Q8] 使用 mktemp 生成唯一临时文件，避免并发冲突
-    local tmp_file
-    tmp_file=$(mktemp "/tmp/inition_bin_XXXXXX") || { log_warn "mktemp 失败，跳过 ${name}"; return 1; }
-
-    # 选择下载工具
-    if command -v wget &>/dev/null; then
-        execute wget -q -O "$tmp_file" "$url"
-    elif command -v curl &>/dev/null; then
-        execute curl -fsSL -o "$tmp_file" "$url"
-    else
-        log_warn "没有可用的下载工具（wget/curl），跳过 ${name}"
+    if ! actual=$(sha256sum -- "$source") || [[ ${actual%% *} != "$expected" ]]; then
+        log_error "$name 的项目文件缺失或 SHA256 校验失败"
         return 1
     fi
-
-    if [[ "$DRY_RUN" == true ]]; then
-        return 0
-    fi
-
-    if [[ -f "$tmp_file" ]]; then
-        chmod +x "$tmp_file"
-        mv "$tmp_file" "${dest}/${name}"
-        if command -v "$name" &>/dev/null; then
-            log_info "✓ ${name} 安装成功"
-        else
-            log_warn "${name} 已放置到 ${dest}/ 但可能无法执行"
-        fi
-    else
-        log_warn "${name} 下载失败"
-        return 1
-    fi
+    execute install -d -m 755 -- "$CUSTOM_TOOLS_DIR" || return 1
+    execute install -m 755 -- "$source" "$CUSTOM_TOOLS_DIR/$name"
 }
 
 # ═══════════════════════════════════════════════════════════════
@@ -636,28 +600,8 @@ install_fetch_tool() {
         install_packages fastfetch && command -v fastfetch &>/dev/null && return 0
     fi
 
-    log_info "软件源中无 fastfetch，尝试拉取 neofetch 最终发布版..."
-    local tmp_file
-    tmp_file=$(mktemp "/tmp/inition_neofetch_XXXXXX") || return 1
-    if command -v curl &>/dev/null; then
-        execute curl -fsSL -o "$tmp_file" https://raw.githubusercontent.com/dylanaraps/neofetch/master/neofetch || true
-    elif command -v wget &>/dev/null; then
-        execute wget -q -O "$tmp_file" https://raw.githubusercontent.com/dylanaraps/neofetch/master/neofetch || true
-    fi
-
-    if [[ "$DRY_RUN" == true ]]; then
-        return 0
-    fi
-
-    if [[ -s "$tmp_file" ]] && head -1 "$tmp_file" 2>/dev/null | grep -q '^#!/'; then
-        chmod +x "$tmp_file"
-        mv "$tmp_file" /usr/local/bin/neofetch
-        log_info "✓ 已安装 neofetch 到 /usr/local/bin"
-    else
-        rm -f "$tmp_file"
-        log_warn "neofetch/fastfetch 均不可用（GitHub 可能不可达），不影响其他工具"
-        return 1
-    fi
+    log_warn "fastfetch 不在当前发行版软件源中，跳过系统信息工具"
+    return 0
 }
 
 # ═══════════════════════════════════════════════════════════════
@@ -761,13 +705,16 @@ install_basic_tools() {
 # 安装自定义工具 [A2 通用函数] [C3 幂等]
 # ═══════════════════════════════════════════════════════════════
 install_custom_tools() {
-    log_step "安装自定义工具..."
-
+    local i asset_dir
+    if [[ $(uname -m) != x86_64 ]]; then
+        log_warn '内置 bandwhich 和 tcping 仅支持 Linux x86_64，跳过自定义工具模块'
+        return 0
+    fi
+    asset_dir=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../assets/linux-amd64" && pwd -P) || return 1
     for i in "${!CUSTOM_TOOL_NAMES[@]}"; do
-        download_and_install_binary "${CUSTOM_TOOL_NAMES[$i]}" "${CUSTOM_TOOL_URLS[$i]}"
+        install_bundled_binary "${CUSTOM_TOOL_NAMES[$i]}" "$asset_dir/${CUSTOM_TOOL_NAMES[$i]}" "${CUSTOM_TOOL_SHA256[$i]}" || return 1
     done
-
-    log_info "自定义工具安装完成"
+    log_info '自定义工具模块检查完成'
 }
 
 # ═══════════════════════════════════════════════════════════════
@@ -1747,58 +1694,11 @@ is_private_ip() {
 
 # 根据 IP 地理位置检测推荐时区
 detect_timezone_by_ip() {
-    local public_ip=""
-    local detected_tz=""
-    local detected_country=""
-    local detected_city=""
-
-    # 1. 获取公网 IP
-    log_info "获取服务器公网 IP..."
-    if command -v curl &>/dev/null; then
-        public_ip=$(curl -fsSL --connect-timeout 5 --max-time 10 https://ip.sb 2>/dev/null || \
-                    curl -fsSL --connect-timeout 5 --max-time 10 https://ifconfig.me 2>/dev/null || \
-                    curl -fsSL --connect-timeout 5 --max-time 10 https://api.ipify.org 2>/dev/null || true)
-    fi
-
-    if [[ -z "$public_ip" ]]; then
-        log_warn "无法获取公网 IP，使用默认时区: $DEFAULT_TIMEZONE"
-        echo "$DEFAULT_TIMEZONE"
-        return
-    fi
-
-    log_info "服务器公网 IP: $public_ip"
-
-    # 2. 检查是否为内网地址
-    if is_private_ip "$public_ip"; then
-        log_info "检测到内网地址，默认使用中国时区: $DEFAULT_TIMEZONE"
-        echo "$DEFAULT_TIMEZONE"
-        return
-    fi
-
-    # 3. 通过 IP 查询地理位置和时区
-    log_info "查询 IP 地理位置..."
-    local geo_json=""
-    geo_json=$(curl -fsSL --connect-timeout 5 --max-time 10 "http://ip-api.com/json/${public_ip}?fields=status,country,city,timezone" 2>/dev/null || true)
-
-    if [[ -n "$geo_json" ]] && echo "$geo_json" | grep -q '"status":"success"'; then
-        detected_tz=$(echo "$geo_json" | grep -oP '"timezone":"\K[^"]+' 2>/dev/null || \
-                      echo "$geo_json" | sed -n 's/.*"timezone":"\([^"]*\)".*/\1/p')
-        detected_country=$(echo "$geo_json" | grep -oP '"country":"\K[^"]+' 2>/dev/null || \
-                           echo "$geo_json" | sed -n 's/.*"country":"\([^"]*\)".*/\1/p')
-        detected_city=$(echo "$geo_json" | grep -oP '"city":"\K[^"]+' 2>/dev/null || \
-                        echo "$geo_json" | sed -n 's/.*"city":"\([^"]*\)".*/\1/p')
-    fi
-
-    if [[ -n "$detected_tz" ]]; then
-        log_info "IP 地理位置: ${detected_country} / ${detected_city}"
-        log_info "推荐时区: ${detected_tz}"
-        echo "$detected_tz"
-    else
-        log_warn "无法通过 IP 检测时区，使用默认: $DEFAULT_TIMEZONE"
-        echo "$DEFAULT_TIMEZONE"
-    fi
+    local fallback="${1:-$DEFAULT_TIMEZONE}"
+    valid_timezone "$fallback" || fallback=$DEFAULT_TIMEZONE
+    log_info "使用默认时区：$fallback" >&2
+    printf '%s\n' "$fallback"
 }
-
 
 configure_timezone_ntp() {
     log_step "配置时区和 NTP 时间同步..."
@@ -1963,121 +1863,12 @@ get_fail2ban_whitelist() {
 }
 
 # ═══════════════════════════════════════════════════════════════
-# [B1] 运行外部脚本（增加 SHA256 完整性校验）
+# [B1] 外部脚本模块已移除，项目脚本随仓库发布
 # ═══════════════════════════════════════════════════════════════
 run_external_script() {
-    log_step "准备运行外部脚本..."
-
-    if [[ "$INTERACTIVE_MODE" == true ]]; then
-        echo -e "${YELLOW}即将运行外部脚本，该脚本可能包含SSH端口修改等配置${NC}"
-        echo -e "${YELLOW}按任意键继续...${NC}"
-        read -n 1 -s
-    fi
-
-    if ! command -v curl &>/dev/null; then
-        log_error "curl 不可用，无法执行外部脚本"
-        return 1
-    fi
-
-    # [Q8] 使用 mktemp 生成唯一临时文件，避免时间戳冲突
-    local tmp_script
-    tmp_script=$(mktemp "/tmp/inition_ext_XXXXXX.sh") || { log_error "mktemp 失败，无法创建临时文件"; return 1; }
-    local retry_count=0
-
-    log_info "下载外部脚本..."
-
-    while [[ $retry_count -lt $EXTERNAL_SCRIPT_MAX_RETRIES ]]; do
-        retry_count=$((retry_count + 1))
-        log_info "下载尝试 (第 ${retry_count}/${EXTERNAL_SCRIPT_MAX_RETRIES} 次)..."
-
-        if curl -fsSL -o "$tmp_script" "$EXTERNAL_SCRIPT_URL" 2>/dev/null; then
-            break
-        fi
-
-        if [[ $retry_count -lt $EXTERNAL_SCRIPT_MAX_RETRIES ]]; then
-            log_warn "下载失败，等待3秒后重试..."
-            sleep 3
-        fi
-    done
-
-    if [[ ! -f "$tmp_script" ]] || [[ ! -s "$tmp_script" ]]; then
-        log_error "外部脚本下载失败"
-        rm -f "$tmp_script" 2>/dev/null
-        return 1
-    fi
-
-    # [B1] SHA256 完整性校验
-    local actual_sha256
-    if command -v sha256sum &>/dev/null; then
-        actual_sha256=$(sha256sum "$tmp_script" | awk '{print $1}')
-    elif command -v shasum &>/dev/null; then
-        actual_sha256=$(shasum -a 256 "$tmp_script" | awk '{print $1}')
-    fi
-
-    if [[ -n "$actual_sha256" ]]; then
-        if [[ -n "$EXTERNAL_SCRIPT_SHA256" ]]; then
-            if [[ "$actual_sha256" != "$EXTERNAL_SCRIPT_SHA256" ]]; then
-                log_error "外部脚本 SHA256 校验失败！"
-                log_error "  预期: $EXTERNAL_SCRIPT_SHA256"
-                log_error "  实际: $actual_sha256"
-                log_error "脚本可能已被篡改，拒绝执行"
-
-                if [[ "$INTERACTIVE_MODE" == true ]]; then
-                    echo -e "${RED}SHA256 校验失败！是否仍然继续执行？(y/N)${NC}"
-                    read -r force_run
-                    if [[ ! "$force_run" =~ ^[Yy]$ ]]; then
-                        rm -f "$tmp_script"
-                        return 1
-                    fi
-                    log_warn "用户强制执行未通过校验的脚本"
-                else
-                    rm -f "$tmp_script"
-                    return 1
-                fi
-            else
-                log_info "✓ 外部脚本 SHA256 校验通过"
-            fi
-        else
-            log_warn "未配置 SHA256 校验，跳过完整性验证"
-            log_info "脚本 SHA256: $actual_sha256"
-            log_info "如需启用校验，请将此哈希值填入脚本头部的 EXTERNAL_SCRIPT_SHA256 变量"
-        fi
-    fi
-
-    # 执行脚本
-    if [[ "$DRY_RUN" == true ]]; then
-        log_dry "  bash ${tmp_script}"
-        rm -f "$tmp_script"
-        return 0
-    fi
-
-    log_info "正在执行外部脚本..."
-    if bash "$tmp_script"; then
-        log_info "外部脚本执行成功"
-        rm -f "$tmp_script"
-        return 0
-    else
-        local exit_code=$?
-        log_warn "外部脚本执行失败 (退出码: $exit_code)"
-        rm -f "$tmp_script"
-
-        if [[ "$INTERACTIVE_MODE" == true ]]; then
-            echo -e "${YELLOW}是否继续执行后续配置？(y/n)${NC}"
-            read -r continue_choice
-            if [[ "$continue_choice" =~ ^[Yy]$ ]]; then
-                log_warn "跳过外部脚本，继续使用默认配置"
-                return 1
-            else
-                log_error "用户选择退出"
-                exit 1
-            fi
-        else
-            log_warn "非交互模式，继续后续配置"
-            return 1
-        fi
-    fi
+    log_error '外部脚本模块已移除；项目脚本均随项目发布'
+    return 2
 }
-
 # ═══════════════════════════════════════════════════════════════
 # 重新检测SSH端口并更新iptables规则
 # ═══════════════════════════════════════════════════════════════
@@ -2649,7 +2440,7 @@ show_custom_menu() {
     echo -e "  ${GREEN} 5${NC}) 防火墙配置 (iptables IPv4)"
     echo -e "  ${GREEN} 6${NC}) IPv6 防火墙配置"
     echo -e "  ${GREEN} 7${NC}) fail2ban 安装与配置"
-    echo -e "  ${GREEN} 8${NC}) 外部脚本执行"
+    echo -e "  ${GREEN} 8${NC}) 外部脚本（已移除）"
     echo -e "  ${GREEN} 9${NC}) 内核参数优化 (sysctl + BBR)"
     echo -e "  ${GREEN}10${NC}) Swap 配置"
     echo -e "  ${GREEN}11${NC}) 时区 / NTP 配置"
@@ -2688,7 +2479,7 @@ show_custom_menu() {
             5)  MOD_FIREWALL=true ;;
             6)  MOD_IPV6_FIREWALL=true ;;
             7)  MOD_FAIL2BAN=true ;;
-            8)  MOD_EXTERNAL_SCRIPT=true ;;
+            8)  MOD_EXTERNAL_SCRIPT=false ;;
             9)  MOD_SYSCTL=true ;;
             10) MOD_SWAP=true ;;
             11) MOD_TIMEZONE=true ;;
@@ -2987,16 +2778,7 @@ main() {
         install_fail2ban
     fi
 
-    # ────────────────────────────────────────────────────────
-    # 第二阶段：外部脚本
-    # ────────────────────────────────────────────────────────
-
-    if [[ "$MOD_EXTERNAL_SCRIPT" == true ]]; then
-        advance_step "运行外部脚本"
-        if ! run_external_script; then
-            log_warn "外部脚本运行失败，继续使用默认配置"
-        fi
-    fi
+    # 项目脚本均随仓库发布，不执行外部脚本。
 
     # ────────────────────────────────────────────────────────
     # 第三阶段：SSH端口更新与fail2ban配置

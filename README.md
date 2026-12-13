@@ -1,6 +1,6 @@
 # inition 项目
 
-inition 是一套 Linux 主机初始化与加固脚本，包含防火墙、Fail2ban、SSH 端口迁移、内核参数、Swap 和时区管理。
+inition 是一套 Linux 主机初始化与加固脚本，包含防火墙、Fail2ban、SSH 端口迁移、内核参数、Swap 和时区管理。`bandwhich` 与 `tcping` 随项目发布，运行时只使用项目文件和发行版软件源。
 
 ## 快速开始
 
@@ -33,6 +33,11 @@ inition_installer=$(wget -qO- https://raw.githubusercontent.com/Lee-Bluce/initio
 - `install.sh` 提供免 Git 安装入口。
 - `runtime/` 存放已构建的主脚本和 SSH、Netplan 助手。
 - `build/` 存放主脚本的构建输入和 Python 构建脚本。
+- `assets/source/` 保存上游源码归档与其中的许可证。`assets/linux-amd64/` 保存上游发布的 Linux x86_64 静态构建。安装时校验 SHA256，其他架构跳过这两个工具。
+
+内置工具使用 bandwhich v0.23.1 和 tcping v2.8.0 的上游发布版。[bandwhich](https://github.com/imsnif/bandwhich/releases/tag/v0.23.1) · [tcping](https://github.com/pouriyajamshidi/tcping/releases/tag/v2.8.0)
+
+Debian 13 使用 Fail2ban 的 `nftables` 动作。脚本会补齐 `nft` 依赖，并分别检查 SSH jail 的 IPv4 和 IPv6 封禁集合及对应规则。
 
 ## 构建与校验
 

@@ -24,9 +24,20 @@ if [[ ! -e $install_dir ]]; then
     mkdir -- "$stage_dir/project"
     tar -xzf "$archive" -C "$stage_dir/project" --strip-components=1 \
         --no-same-owner --no-same-permissions \
+        inition-project-main/SHA256SUMS \
         inition-project-main/inition \
         inition-project-main/runtime/inition.sh \
-        inition-project-main/runtime/Linux_tools.sh
+        inition-project-main/runtime/Linux_tools.sh \
+        inition-project-main/assets/linux-amd64/bandwhich \
+        inition-project-main/assets/linux-amd64/tcping
+    (
+        cd "$stage_dir/project"
+        for file in inition runtime/inition.sh runtime/Linux_tools.sh assets/linux-amd64/{bandwhich,tcping}; do
+            checksum=$(awk -v file="$file" '$2 == file && length($1) == 64 && $1 !~ /[^0-9a-f]/ {print $1}' SHA256SUMS)
+            [[ ${#checksum} == 64 ]]
+            printf '%s  %s\n' "$checksum" "$file" | sha256sum -c -
+        done
+    )
     chmod 755 "$stage_dir/project/inition"
     bash -n "$stage_dir/project/inition"
     bash -n "$stage_dir/project/runtime/inition.sh"

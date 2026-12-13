@@ -42,7 +42,7 @@ F2B_FINDTIME=600                       # 查找窗口（秒）
 F2B_BANTIME=-1                         # 封禁时长（-1=永久）
 F2B_WHITELIST="127.0.0.1/8 ::1"       # 默认白名单
 F2B_WHITELIST_FILE="/etc/fail2ban/whitelist.local"  # 额外白名单文件路径
-F2B_BANACTION="nftables-multiport"     # 封禁方式：nftables-multiport(默认,单条 inet 规则同时封 IPv4+IPv6)|iptables-multiport(仅 IPv4)|iptables-allports
+F2B_BANACTION="nftables"     # 封禁方式：nftables（默认，使用独立的 IPv4 / IPv6 集合）|iptables-multiport(仅 IPv4)|iptables-allports
 F2B_JAILS_EXTRA=()                     # [F8] 额外启用的 jail（可加: nginx-http-auth postfix recidive）；默认留空，仅在安装对应服务后再填入
 
 # --- 恶意网段封禁 ---
@@ -52,18 +52,13 @@ BAD_SUBNET_THRESHOLD=10                # 超过此次数失败登录的 /24 网�
 BASIC_TOOLS_APT=(btop net-tools curl wget mtr-tiny traceroute)  # [Q7] 改为数组，避免分词歧义
 BASIC_TOOLS_YUM=(btop net-tools curl wget mtr traceroute)
 
-# --- 自定义二进制工具 [name]=url ---
+# --- 自定义二进制工具（随项目发布） ---
 CUSTOM_TOOL_NAMES=("bandwhich" "tcping")
-CUSTOM_TOOL_URLS=(
-    "https://dl.lierye.shop/BAK/bandwhich"
-    "https://dl.lierye.shop/Tools/tcping"
+CUSTOM_TOOL_SHA256=(
+    cc64d0a37e599f52b08572c472429cbc37d10a32d4bf6ece72cd48cac58dc857
+    6c60ec7b6a067d178c28badc99a2bfebc999db8a0e6b9b6d81768d563cdde5bb
 )
 CUSTOM_TOOLS_DIR="/usr/local/bin"
-
-# --- 外部脚本 ---
-EXTERNAL_SCRIPT_URL="https://dl.lierye.shop/Tools/Linux_tools.sh"
-EXTERNAL_SCRIPT_SHA256=""              # 留空跳过校验；填入哈希值则启用完整性校验
-EXTERNAL_SCRIPT_MAX_RETRIES=3
 
 # --- 日志配置 ---
 LOG_FILE="/var/log/inition.log"
@@ -90,7 +85,7 @@ MOD_RSYSLOG=true
 MOD_FIREWALL=true
 MOD_IPV6_FIREWALL=true
 MOD_FAIL2BAN=true
-MOD_EXTERNAL_SCRIPT=true
+MOD_EXTERNAL_SCRIPT=false
 MOD_SYSCTL=true
 MOD_SWAP=true
 MOD_TIMEZONE=true
@@ -205,7 +200,7 @@ execute() {
 check_network() {
     log_step "检测网络连通性..."
 
-    local test_urls=("https://dl.lierye.shop" "https://www.baidu.com" "https://www.google.com")
+    local test_urls=("https://deb.debian.org" "https://raw.githubusercontent.com")
 
     for url in "${test_urls[@]}"; do
         if curl -fsSL --connect-timeout 5 --max-time 10 -o /dev/null "$url" 2>/dev/null; then
@@ -223,7 +218,7 @@ check_network() {
     # [F9] 最小化镜像可能既无 curl/wget 也无 ping（本脚本会稍后安装它们），改用 DNS 解析检测
     if ! command -v curl &>/dev/null && ! command -v wget &>/dev/null; then
         log_warn "未安装 curl/wget，改用 DNS 解析检测网络..."
-        if getent hosts "deb.debian.org" &>/dev/null || getent hosts "dl.lierye.shop" &>/dev/null; then
+        if getent hosts "deb.debian.org" &>/dev/null || getent hosts "raw.githubusercontent.com" &>/dev/null; then
             log_info "DNS 解析正常，继续执行（安装基础工具后网络能力会自动恢复）"
             return 0
         fi
@@ -235,51 +230,20 @@ check_network() {
 }
 
 # ═══════════════════════════════════════════════════════════════
-# [A2] 通用二进制文件下载安装函数（消除重复代码）
+# [A2] 内置二进制安装与完整性校验
 # ═══════════════════════════════════════════════════════════════
-download_and_install_binary() {
-    local name="$1"
-    local url="$2"
-    local dest="${3:-$CUSTOM_TOOLS_DIR}"
-
-    log_info "下载并安装 ${name}..."
-
-    # 检查是否已安装 [C3]
-    if command -v "$name" &>/dev/null; then
-        log_info "✓ ${name} 已安装，跳过"
+install_bundled_binary() {
+    local name="$1" source="$2" expected="$3" actual
+    if command -v "$name" >/dev/null; then
+        log_info "$name 已安装，跳过"
         return 0
     fi
-
-    # [Q8] 使用 mktemp 生成唯一临时文件，避免并发冲突
-    local tmp_file
-    tmp_file=$(mktemp "/tmp/inition_bin_XXXXXX") || { log_warn "mktemp 失败，跳过 ${name}"; return 1; }
-
-    # 选择下载工具
-    if command -v wget &>/dev/null; then
-        execute wget -q -O "$tmp_file" "$url"
-    elif command -v curl &>/dev/null; then
-        execute curl -fsSL -o "$tmp_file" "$url"
-    else
-        log_warn "没有可用的下载工具（wget/curl），跳过 ${name}"
+    if ! actual=$(sha256sum -- "$source") || [[ ${actual%% *} != "$expected" ]]; then
+        log_error "$name 的项目文件缺失或 SHA256 校验失败"
         return 1
     fi
-
-    if [[ "$DRY_RUN" == true ]]; then
-        return 0
-    fi
-
-    if [[ -f "$tmp_file" ]]; then
-        chmod +x "$tmp_file"
-        mv "$tmp_file" "${dest}/${name}"
-        if command -v "$name" &>/dev/null; then
-            log_info "✓ ${name} 安装成功"
-        else
-            log_warn "${name} 已放置到 ${dest}/ 但可能无法执行"
-        fi
-    else
-        log_warn "${name} 下载失败"
-        return 1
-    fi
+    execute install -d -m 755 -- "$CUSTOM_TOOLS_DIR" || return 1
+    execute install -m 755 -- "$source" "$CUSTOM_TOOLS_DIR/$name"
 }
 
 # ═══════════════════════════════════════════════════════════════
@@ -495,28 +459,8 @@ install_fetch_tool() {
         install_packages fastfetch && command -v fastfetch &>/dev/null && return 0
     fi
 
-    log_info "软件源中无 fastfetch，尝试拉取 neofetch 最终发布版..."
-    local tmp_file
-    tmp_file=$(mktemp "/tmp/inition_neofetch_XXXXXX") || return 1
-    if command -v curl &>/dev/null; then
-        execute curl -fsSL -o "$tmp_file" https://raw.githubusercontent.com/dylanaraps/neofetch/master/neofetch || true
-    elif command -v wget &>/dev/null; then
-        execute wget -q -O "$tmp_file" https://raw.githubusercontent.com/dylanaraps/neofetch/master/neofetch || true
-    fi
-
-    if [[ "$DRY_RUN" == true ]]; then
-        return 0
-    fi
-
-    if [[ -s "$tmp_file" ]] && head -1 "$tmp_file" 2>/dev/null | grep -q '^#!/'; then
-        chmod +x "$tmp_file"
-        mv "$tmp_file" /usr/local/bin/neofetch
-        log_info "✓ 已安装 neofetch 到 /usr/local/bin"
-    else
-        rm -f "$tmp_file"
-        log_warn "neofetch/fastfetch 均不可用（GitHub 可能不可达），不影响其他工具"
-        return 1
-    fi
+    log_warn "fastfetch 不在当前发行版软件源中，跳过系统信息工具"
+    return 0
 }
 
 # ═══════════════════════════════════════════════════════════════
@@ -620,13 +564,16 @@ install_basic_tools() {
 # 安装自定义工具 [A2 通用函数] [C3 幂等]
 # ═══════════════════════════════════════════════════════════════
 install_custom_tools() {
-    log_step "安装自定义工具..."
-
+    local i asset_dir
+    if [[ $(uname -m) != x86_64 ]]; then
+        log_warn '内置 bandwhich 和 tcping 仅支持 Linux x86_64，跳过自定义工具模块'
+        return 0
+    fi
+    asset_dir=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../assets/linux-amd64" && pwd -P) || return 1
     for i in "${!CUSTOM_TOOL_NAMES[@]}"; do
-        download_and_install_binary "${CUSTOM_TOOL_NAMES[$i]}" "${CUSTOM_TOOL_URLS[$i]}"
+        install_bundled_binary "${CUSTOM_TOOL_NAMES[$i]}" "$asset_dir/${CUSTOM_TOOL_NAMES[$i]}" "${CUSTOM_TOOL_SHA256[$i]}" || return 1
     done
-
-    log_info "自定义工具安装完成"
+    log_info '自定义工具模块检查完成'
 }
 
 # ═══════════════════════════════════════════════════════════════
@@ -728,7 +675,7 @@ get_fail2ban_whitelist() {
 }
 
 # ═══════════════════════════════════════════════════════════════
-# [B1] 运行外部脚本（增加 SHA256 完整性校验）
+# [B1] 外部脚本模块已移除，项目脚本随仓库发布
 # ═══════════════════════════════════════════════════════════════
 block_bad_subnets() {
     log_step "分析SSH登录失败日志并封禁恶意网段..."
@@ -918,7 +865,7 @@ show_custom_menu() {
     echo -e "  ${GREEN} 5${NC}) 防火墙配置 (iptables IPv4)"
     echo -e "  ${GREEN} 6${NC}) IPv6 防火墙配置"
     echo -e "  ${GREEN} 7${NC}) fail2ban 安装与配置"
-    echo -e "  ${GREEN} 8${NC}) 外部脚本执行"
+    echo -e "  ${GREEN} 8${NC}) 外部脚本（已移除）"
     echo -e "  ${GREEN} 9${NC}) 内核参数优化 (sysctl + BBR)"
     echo -e "  ${GREEN}10${NC}) Swap 配置"
     echo -e "  ${GREEN}11${NC}) 时区 / NTP 配置"
@@ -957,7 +904,7 @@ show_custom_menu() {
             5)  MOD_FIREWALL=true ;;
             6)  MOD_IPV6_FIREWALL=true ;;
             7)  MOD_FAIL2BAN=true ;;
-            8)  MOD_EXTERNAL_SCRIPT=true ;;
+            8)  MOD_EXTERNAL_SCRIPT=false ;;
             9)  MOD_SYSCTL=true ;;
             10) MOD_SWAP=true ;;
             11) MOD_TIMEZONE=true ;;
@@ -1090,13 +1037,13 @@ show_help() {
     cat <<'HELP'
 inition v2.1：sudo ./inition [--non-interactive] [--dry-run]
   --config 文件         由 root 拥有的 Bash 配置文件，默认 /etc/inition.conf
-  --modules 列表        tools,custom-tools,logging,firewall,fail2ban,sysctl,swap,timezone,update,external,ssh-port,subnets
+  --modules 列表        tools,custom-tools,logging,firewall,fail2ban,sysctl,swap,timezone,update,ssh-port,subnets
   --confirm-firewall    在验证了新的 SSH 连接后提交待确认的防火墙
   --rollback-firewall   恢复保留的事务快照
   --status              查看实际系统状态
   --uninstall           仅移除自有的防火墙挂载与自有配置文件
 防火墙变更在 180 秒内未独立确认将自动回滚。
-外部脚本为可选项、仅限交互执行，且需要固定的 SHA256 校验。
+所有项目脚本和自定义工具均随项目发布，不依赖未知下载地址。
 HELP
     ACTION=help
 }
@@ -1506,28 +1453,67 @@ ROTATE
     systemctl restart rsyslog || return 1
 }
 
-install_fail2ban() { install_packages fail2ban; }
+install_fail2ban() {
+    local -a packages=(fail2ban)
+    [[ "$F2B_BANACTION" != nftables* ]] || packages+=(nftables)
+    install_packages "${packages[@]}"
+}
 
-# 实测 fail2ban 是否同时封禁 IPv4 与 IPv6（不能只看封禁列表）：
-# 分别封禁一个 TEST-NET 的 IPv4/IPv6 地址，检查其是否真正落入执行层
-# （nft 规则集或 ip/ip6tables），随后解除，避免污染真实封禁。
+fail2ban_firewall_contains() {
+    local ip="$1" family="$2" set_name command prefix nft_family
+    case "$F2B_BANACTION" in
+        nftables*)
+            if [[ "$family" == 4 ]]; then
+                set_name=addr-set-sshd
+                nft_family=ip
+            else
+                set_name=addr6-set-sshd
+                nft_family=ip6
+            fi
+            nft get element inet f2b-table "$set_name" "{ $ip }" >/dev/null 2>&1 &&
+                nft list chain inet f2b-table f2b-chain 2>/dev/null |
+                    grep -E "(^|[[:space:]])$nft_family saddr @$set_name[[:space:]].*(reject|drop)([[:space:]]|$)" >/dev/null
+            ;;
+        iptables*)
+            if [[ "$family" == 4 ]]; then command=iptables; prefix=32; else command=ip6tables; prefix=128; fi
+            "$command" -S f2b-sshd 2>/dev/null |
+                awk -v addr="$ip/$prefix" '$1 == "-A" && $2 == "f2b-sshd" && $3 == "-s" && $4 == addr && $5 == "-j" && ($6 == "REJECT" || $6 == "DROP") {found=1} END {exit !found}'
+            ;;
+        *) return 1 ;;
+    esac
+}
+
+# 仅探测文档保留地址，保留探测前已存在的封禁。
 verify_fail2ban_dualstack() {
     [[ "$DRY_RUN" != true ]] || { log_dry '校验 fail2ban 双栈封禁（IPv4+IPv6）'; return 0; }
     systemctl is-active --quiet fail2ban || return 1
-    local v4=203.0.113.211 v6=2001:db8::211 ok4=0 ok6=0
-    fail2ban-client set sshd banip "$v4" >/dev/null 2>&1 || true
-    fail2ban-client set sshd banip "$v6" >/dev/null 2>&1 || true
-    sleep 1
-    if nft list ruleset 2>/dev/null | grep -q "$v4"; then ok4=1; elif iptables -S 2>/dev/null | grep -q "$v4"; then ok4=1; fi
-    if nft list ruleset 2>/dev/null | grep -q "$v6"; then ok6=1; elif ip6tables -S 2>/dev/null | grep -q "$v6"; then ok6=1; fi
-    fail2ban-client set sshd unbanip "$v4" >/dev/null 2>&1 || true
-    fail2ban-client set sshd unbanip "$v6" >/dev/null 2>&1 || true
-    ((ok4 == 1 && ok6 == 1)) || { log_error "fail2ban 双栈校验失败：IPv4=$ok4 IPv6=$ok6（IPv6 未真正被封禁）"; return 1; }
-    log_info 'fail2ban 双栈封禁校验通过：IPv4 与 IPv6 均已实际生效'
+    local v4=203.0.113.211 v6=2001:db8::211 banned attempt ok4=0 ok6=0 added4=0 added6=0 cleanup=0
+    banned=$(fail2ban-client get sshd banip) || return 1
+    if ! tr ' ' '\n' <<< "$banned" | grep -Fx "$v4" >/dev/null; then
+        fail2ban-client set sshd banip "$v4" >/dev/null && added4=1
+    fi
+    if ! tr ' ' '\n' <<< "$banned" | grep -Fx "$v6" >/dev/null; then
+        fail2ban-client set sshd banip "$v6" >/dev/null && added6=1
+    fi
+    for attempt in 1 2 3 4 5; do
+        fail2ban_firewall_contains "$v4" 4 && ok4=1
+        fail2ban_firewall_contains "$v6" 6 && ok6=1
+        ((ok4 && ok6)) && break
+        sleep 1
+    done
+    (( ! added4 )) || fail2ban-client set sshd unbanip "$v4" >/dev/null || cleanup=1
+    (( ! added6 )) || fail2ban-client set sshd unbanip "$v6" >/dev/null || cleanup=1
+    (( ! cleanup )) || { log_error 'fail2ban 探测地址清理失败'; return 1; }
+    ((ok4 && ok6)) || { log_error "fail2ban 双栈校验失败（$F2B_BANACTION）：IPv4=$ok4 IPv6=$ok6"; return 1; }
+    log_info 'fail2ban 双栈封禁校验通过'
 }
 
 configure_fail2ban_after_external() {
     [[ "$DRY_RUN" != true ]] || { log_dry '校验/重载专用 jail.d/99-inition.local，不删除现有状态'; return 0; }
+    if [[ "$F2B_BANACTION" == nftables* ]] && ! command -v nft >/dev/null 2>&1; then
+        install_packages nftables || return 1
+        command -v nft >/dev/null || { log_error '找不到 nft 命令，无法应用 Fail2ban nftables 动作'; return 1; }
+    fi
     local f=/etc/fail2ban/jail.d/99-inition.local backup ports whitelist banned="" ip
     if systemctl is-active --quiet fail2ban; then
         banned=$(fail2ban-client get sshd banip 2>/dev/null) || return 1
@@ -1557,7 +1543,7 @@ EOF
     systemctl enable fail2ban || return 1
     if systemctl is-active --quiet fail2ban; then
         fail2ban-client reload || { cp -a "$f" "$backup.failed"; if grep -qx absent "$backup"; then rm -f "$f"; else cp -a "$backup" "$f"; fi; fail2ban-client reload; return 1; }
-        if [[ ${1:-} == refresh-ports ]] || ! fail2ban-client get sshd actions | grep -Fxq "$F2B_BANACTION"; then
+        if [[ ${1:-} == refresh-ports ]] || ! fail2ban-client get sshd actions | grep -Fx "${F2B_BANACTION%%\[*}" >/dev/null; then
             log_info '重新加载 SSH jail 的端口及封禁方式，并保留封禁列表'
             fail2ban-client reload --restart sshd || return 1
             for ip in $banned; do fail2ban-client set sshd banip "$ip" || return 1; done
@@ -1565,7 +1551,7 @@ EOF
     else
         systemctl start fail2ban || return 1
     fi
-    fail2ban-client get sshd actions | grep -Fxq "$F2B_BANACTION" || return 1
+    fail2ban-client get sshd actions | grep -Fx "${F2B_BANACTION%%\[*}" >/dev/null || return 1
     for ip in $banned; do fail2ban-client get sshd banip | tr ' ' '\n' | grep -Fxq "$ip" || return 1; done
     fail2ban-client status sshd || return 1
     verify_fail2ban_dualstack || return 1
@@ -1577,17 +1563,10 @@ valid_timezone() {
 }
 
 detect_timezone_by_ip() {
-    local json tz fallback="${1:-$DEFAULT_TIMEZONE}"
-    log_info '正在通过 HTTPS 检测时区' >&2
-    json=$(curl -fsSL --connect-timeout 5 --max-time 10 https://ipapi.co/json/ 2>/dev/null) || json='{}'
-    tz=$(printf '%s' "$json" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("timezone") or "")' 2>/dev/null) || tz=""
-    if valid_timezone "$tz"; then
-        printf '%s\n' "$tz"
-    else
-        valid_timezone "$fallback" || fallback=$DEFAULT_TIMEZONE
-        log_warn "自动检测不可用，推荐使用 $fallback" >&2
-        printf '%s\n' "$fallback"
-    fi
+    local fallback="${1:-$DEFAULT_TIMEZONE}"
+    valid_timezone "$fallback" || fallback=$DEFAULT_TIMEZONE
+    log_info "使用默认时区：$fallback" >&2
+    printf '%s\n' "$fallback"
 }
 configure_timezone_ntp() {
     local tz="${TIMEZONE_OVERRIDE:-}" suggested current choice
@@ -1782,14 +1761,8 @@ UNIT
 }
 
 run_external_script() {
-    [[ "$INTERACTIVE_MODE" == true ]] || { log_error '无人值守执行下已禁用交互式外部脚本'; return 1; }
-    [[ -n "$EXTERNAL_SCRIPT_SHA256" ]] || { log_error '执行前请固定经审计的外部脚本 SHA256'; return 1; }
-    [[ "$DRY_RUN" != true ]] || { log_dry '下载并校验已固定哈希的外部脚本'; return 0; }
-    local f
-    f=$(mktemp)
-    curl -fsSL --connect-timeout 5 --max-time 60 -o "$f" "$EXTERNAL_SCRIPT_URL" || { rm -f "$f"; return 1; }
-    [[ $(sha256sum "$f" | awk '{print $1}') == "$EXTERNAL_SCRIPT_SHA256" ]] || { rm -f "$f"; return 1; }
-    bash "$f"; local rc=$?; rm -f "$f"; return "$rc"
+    log_error '外部脚本模块已移除；项目脚本均随项目发布'
+    return 2
 }
 
 prompt_ssh_port() {
@@ -1933,7 +1906,7 @@ main() {
                 update) MOD_UPDATE=true ;; tools) MOD_BASIC_TOOLS=true ;; custom-tools) MOD_CUSTOM_TOOLS=true ;;
                 logging) MOD_RSYSLOG=true ;; firewall) MOD_FIREWALL=true; MOD_IPV6_FIREWALL=true ;;
                 fail2ban) MOD_FAIL2BAN=true ;; sysctl) MOD_SYSCTL=true ;; swap) MOD_SWAP=true ;;
-                timezone) MOD_TIMEZONE=true ;; external) MOD_EXTERNAL_SCRIPT=true ;; ssh-port) MOD_SSH_PORT=true ;; subnets) MOD_BLOCK_SUBNETS=true ;;
+                timezone) MOD_TIMEZONE=true ;; external) log_warn '外部脚本模块已移除，忽略 external' ;; ssh-port) MOD_SSH_PORT=true ;; subnets) MOD_BLOCK_SUBNETS=true ;;
                 *) log_error "未知模块：$module"; return 2 ;;
             esac
         done
@@ -1957,7 +1930,7 @@ main() {
     if [[ "$MOD_FAIL2BAN" == true ]]; then
         run_step fail2ban-install install_fail2ban || return 1
     fi
-    [[ "$MOD_EXTERNAL_SCRIPT" != true ]] || run_step external run_external_script || return 1
+    [[ "$MOD_EXTERNAL_SCRIPT" != true ]] || { log_warn '外部脚本模块已移除，跳过'; MOD_EXTERNAL_SCRIPT=false; }
     [[ "$MOD_SYSCTL" != true ]] || run_step sysctl configure_sysctl || return 1
     [[ "$MOD_SWAP" != true ]] || run_step swap configure_swap || return 1
     [[ "$MOD_TIMEZONE" != true ]] || run_step timezone configure_timezone_ntp || return 1
