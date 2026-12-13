@@ -1021,6 +1021,7 @@ parse_args() {
             --non-interactive) INTERACTIVE_MODE=false ;;
             --config) CONFIG_FILE="${2:?config path required}"; shift ;;
             --modules) MODULES_OVERRIDE="${2:?comma separated modules required}"; shift ;;
+            --ssh-port) REQUESTED_SSH_PORT="${2:?port required}"; shift ;;
             --confirm-firewall) ACTION=confirm ;;
             --rollback-firewall) ACTION=rollback ;;
             --restore-owned) ACTION=restore-owned; RESTORE_FAMILY="${2:?family required}"; RESTORE_FILE="${3:?snapshot required}"; shift 2 ;;
@@ -1038,11 +1039,12 @@ show_help() {
 inition v2.1：sudo ./inition [--non-interactive] [--dry-run]
   --config 文件         由 root 拥有的 Bash 配置文件，默认 /etc/inition.conf
   --modules 列表        tools,custom-tools,logging,firewall,fail2ban,sysctl,swap,timezone,update,ssh-port,subnets
+  --ssh-port 数字       直接修改 SSH 端口，无需二次确认
   --confirm-firewall    在验证了新的 SSH 连接后提交待确认的防火墙
   --rollback-firewall   恢复保留的事务快照
   --status              查看实际系统状态
   --uninstall           仅移除自有的防火墙挂载与自有配置文件
-防火墙变更在 180 秒内未独立确认将自动回滚。
+单独应用防火墙时，180 秒内未确认将自动回滚。
 所有项目脚本和自定义工具均随项目发布，不依赖未知下载地址。
 HELP
     ACTION=help
@@ -1233,7 +1235,7 @@ firewall_transaction() {
         return 1
     fi
     install_iptables_legacy || return 1
-    detect_ssh_port || return 1
+    detect_ssh_port "${NEW_SSH_PORT:-}" || return 1
     local txn id
     id="$(date +%Y%m%dT%H%M%S)-$$"
     txn="/var/backups/inition/$id"
@@ -1241,16 +1243,19 @@ firewall_transaction() {
     if [[ -n ${NEW_SSH_PORT:-} ]]; then
         printf '%s\n' "$NEW_SSH_PORT" > "$txn/ssh-port" || return 1
         printf '%s\n' "${SSH_PORTS[@]}" > "$txn/ssh-ports" || return 1
+        select_only_ssh_port "$NEW_SSH_PORT"
         if [[ ${ADOPT_SSH_PORT:-false} == true ]]; then touch "$txn/ssh-adopt" || return 1; fi
     fi
     save_firewall_settings > "$txn/firewall.conf" || return 1
     iptables-save > "$txn/before.v4" || return 1
     ip6tables-save > "$txn/before.v6" || return 1
-    install -m 700 "$INITION_SCRIPT" "$txn/inition-rollback-code.sh" || return 1
-    local backend
-    if iptables --version | grep -q nf_tables; then backend=nft; else backend=legacy; fi
-    command -v "iptables-$backend-restore" > "$txn/restore4" || return 1
-    command -v "ip6tables-$backend-restore" > "$txn/restore6" || return 1
+    if [[ -z ${NEW_SSH_PORT:-} ]]; then
+        install -m 700 "$INITION_SCRIPT" "$txn/inition-rollback-code.sh" || return 1
+        local backend
+        if iptables --version | grep -q nf_tables; then backend=nft; else backend=legacy; fi
+        command -v "iptables-$backend-restore" > "$txn/restore4" || return 1
+        command -v "ip6tables-$backend-restore" > "$txn/restore6" || return 1
+    fi
     fw_candidate 4 "$txn/candidate.v4" || return 1
     fw_candidate 6 "$txn/candidate.v6" || return 1
     iptables-restore --test --noflush < "$txn/candidate.v4.owned" || return 1
@@ -1268,6 +1273,11 @@ firewall_transaction() {
         grep -q -- "-p udp --dport $cp -j ACCEPT" "$txn/candidate.v6.owned" || { log_error "自定义 UDP 端口 $cp 在 IPv4/IPv6 候选中不一致，已中止"; return 1; }
     done
     log_info "IPv4/IPv6 端口一致性校验通过（自定义 TCP: ${CUSTOM_TCP_PORTS[*]:-无}；UDP: ${CUSTOM_UDP_PORTS[*]:-无}）"
+    if [[ -n ${NEW_SSH_PORT:-} ]]; then
+        SSH_TXN=$txn
+        log_info "SSH 与防火墙备份：$txn"
+        return 0
+    fi
     cat > "$txn/rollback.sh" <<EOF
 #!/bin/bash
 set -eu
@@ -1297,9 +1307,7 @@ EOF
     if ! iptables-restore -w 10 --noflush < "$txn/candidate.v4.owned" || ! ip6tables-restore -w 10 --noflush < "$txn/candidate.v6.owned"; then
         /bin/bash "$txn/rollback.sh"; return 1
     fi
-    if [[ -z ${NEW_SSH_PORT:-} ]]; then
-        log_warn "防火墙待确认：请先测试新的 SSH 登录，然后运行：bash $INITION_SCRIPT --confirm-firewall"
-    fi
+    log_warn "防火墙待确认：请先测试新的 SSH 登录，然后运行：bash $INITION_SCRIPT --confirm-firewall"
     log_info "备份：$txn；${ROLLBACK_SECONDS} 秒后自动回滚。NAT 与 FORWARD 未改动。"
 }
 
@@ -1307,24 +1315,15 @@ save_firewall_settings() {
     declare -p SSH_PORTS RETIRED_SSH_PORTS OPEN_TCP_PORTS MANAGEMENT_PORTS FTP_PORTS CUSTOM_TCP_PORTS CUSTOM_UDP_PORTS FTP_PASSIVE_RANGE HIGH_PORT_START HIGH_PORT_END DDOS_WINDOW DDOS_THRESHOLD | sed 's/^declare /declare -g /'
 }
 
-finalize_ssh_migration() {
-    local txn=$1 port=$2 old
-    source "$txn/firewall.conf" || return 1
-    bash "${SSH_PORT_HELPER:-$DEFAULT_SSH_HELPER}" --finalize-ssh-listener "$port" "$txn" || return 1
-    while read -r old; do
-        [[ "$old" == "$port" || " ${RETIRED_SSH_PORTS[*]} " == *" $old "* ]] || RETIRED_SSH_PORTS+=("$old")
-    done < "$txn/ssh-ports"
+select_only_ssh_port() {
+    local port=$1 old
+    local -a retired=()
+    for old in "${RETIRED_SSH_PORTS[@]}" "${SSH_PORTS[@]}"; do
+        [[ "$old" == "$port" || " ${retired[*]} " == *" $old "* ]] || retired+=("$old")
+    done
+    RETIRED_SSH_PORTS=("${retired[@]}")
     SSH_PORTS=("$port")
-    if systemctl is-active --quiet fail2ban; then
-        touch "$txn/sshd-jail.changed" || return 1
-        configure_fail2ban_after_external refresh-ports || return 1
-    fi
-    fw_candidate 4 "$txn/final.v4" && fw_candidate 6 "$txn/final.v6" &&
-        iptables-restore --test --noflush < "$txn/final.v4.owned" &&
-        ip6tables-restore --test --noflush < "$txn/final.v6.owned" &&
-        iptables-restore -w 10 --noflush < "$txn/final.v4.owned" &&
-        ip6tables-restore -w 10 --noflush < "$txn/final.v6.owned" || return 1
-    save_firewall_settings > "$txn/firewall.final.conf"
+    SSH_PORT=$port
 }
 
 confirm_firewall() (
@@ -1335,27 +1334,23 @@ confirm_firewall() (
     exec 8> "$STATE_DIR/firewall.lock"
     flock -x 8 || return 1
     [[ -f "$STATE_DIR/pending" && $(cat "$STATE_DIR/pending") == "$txn" ]] || return 1
-    local settings="$txn/firewall.conf" port connection=${SSH_CONNECTION:-}
-    if [[ -f "$txn/ssh-port" ]]; then
-        port=$(cat "$txn/ssh-port") || return 1
-        [[ -f "$txn/ssh-ready" && ${connection##* } == "$port" ]] || {
-            log_error '请在迁移完成后，从新 SSH 端口登录并确认'; return 1;
-        }
-        if ! finalize_ssh_migration "$txn" "$port"; then
-            log_error '无法安全关闭旧 SSH 端口，正在回滚'
-            exec 8>&-
-            bash "$txn/rollback.sh"
-            return 1
-        fi
-        settings="$txn/firewall.final.conf"
-    fi
+    [[ ! -f "$txn/ssh-port" ]] || { log_error '旧版 SSH 事务仍在处理，请等待其结束'; return 1; }
+    persist_firewall "$txn" "$txn/firewall.conf" || return 1
+    rm -f "$STATE_DIR/pending"
+    systemctl stop "$(cat "$txn/unit").timer" || true
+    echo "$(date -Is) confirmed $txn" >> "$STATE_DIR/transactions.log"
+    log_info '防火墙已提交；开机服务仅重建自有规则'
+)
+
+persist_firewall() {
+    local txn=$1 settings=$2
     # Persist only owned rules via our service, NOT a snapshot of Docker/F2B chains.
-    install -d -m 755 /usr/local/libexec
+    install -d -m 755 /usr/local/libexec || return 1
     if [[ "$INITION_SCRIPT" != /usr/local/libexec/inition.sh ]]; then
         install -m 700 "$INITION_SCRIPT" /usr/local/libexec/inition.sh || return 1
     fi
-    install -d -m 700 /etc/inition
-    cat > /etc/systemd/system/inition-firewall.service <<'UNIT'
+    install -d -m 700 /etc/inition || return 1
+    cat > /etc/systemd/system/inition-firewall.service <<'UNIT' || return 1
 [Unit]
 Description=inition owned firewall rules (preserve Docker and existing backend)
 After=network-pre.target
@@ -1379,12 +1374,7 @@ UNIT
         (umask 077; save_firewall_settings > /etc/inition/firewall.conf) || return 1
     fi
     echo "$txn" > "$STATE_DIR/last-transaction"
-    rm -f "$STATE_DIR/pending"
-    systemctl stop "$(cat "$txn/unit").timer" || true
-    echo "$(date -Is) confirmed $txn" >> "$STATE_DIR/transactions.log"
-    log_info '防火墙已提交；开机服务仅重建自有规则'
-    if [[ -n ${port:-} ]]; then log_info "SSH 仅监听端口 $port，旧端口已关闭"; fi
-)
+}
 
 boot_firewall() {
     install_iptables_legacy || return 1
@@ -1408,14 +1398,14 @@ rollback_iptables() {
     [[ -f "$STATE_DIR/pending" ]] || return 1
     /bin/bash "$(cat "$STATE_DIR/pending")/rollback.sh"
 }
-update_ssh_port_iptables() { log_info '应用规则前已检测 SSH 端口；迁移请使用分阶段的 change-ssh-port 助手'; }
+update_ssh_port_iptables() { log_info '应用规则前已检测 SSH 端口；修改请使用 network --ssh-port'; }
 add_custom_ports() {
     local input port
     local -a ports=()
     # 仅在“交互模式且标准输入为终端”时才提示输入；非交互或管道输入一律不阻塞。
     if [[ "$INTERACTIVE_MODE" == true && -t 0 ]]; then
         printf '\n本次 inition 入站规则预览（IPv4 / IPv6）\n'
-        printf '  TCP 放行：SSH %s\n' "${SSH_PORTS[*]}${NEW_SSH_PORT:+ $NEW_SSH_PORT}"
+        printf '  TCP 放行：SSH %s\n' "${NEW_SSH_PORT:-${SSH_PORTS[*]}}"
         printf '  TCP 放行：服务 %s，管理 %s，FTP %s（被动范围 %s）\n' \
             "${OPEN_TCP_PORTS[*]:-无}" "${MANAGEMENT_PORTS[*]:-无}" "${FTP_PORTS[*]:-无}" "${FTP_PASSIVE_RANGE/:/-}"
         printf '  TCP / UDP 均放行：%s-%s\n' "$HIGH_PORT_START" "$HIGH_PORT_END"
@@ -1779,10 +1769,15 @@ run_external_script() {
 
 prompt_ssh_port() {
     [[ "$INTERACTIVE_MODE" == true && -t 0 ]] || { log_error 'SSH 端口迁移仅允许在交互终端中执行'; return 1; }
-    local port listeners
+    local port
     printf '当前 SSH 监听端口：%s\n' "${SSH_PORTS[*]}"
     read -r -p '请输入新的 SSH 端口（直接回车保留原端口）：' port || return 1
     [[ -n "$port" ]] || { log_info '已取消 SSH 端口迁移'; return 0; }
+    select_ssh_port "$port"
+}
+
+select_ssh_port() {
+    local port=$1 listeners
     [[ "$port" =~ ^[0-9]{1,5}$ ]] && ((10#$port >= 1 && 10#$port <= 65535)) || { log_error '端口必须是 1 到 65535 的数字'; return 1; }
     port=$((10#$port))
     listeners=$(ss -H -lnt "sport = :$port") || return 1
@@ -1798,22 +1793,20 @@ prompt_ssh_port() {
 }
 
 finish_ssh_migration() (
-    local txn
-    txn=$(cat "$STATE_DIR/pending") || return 1
+    local txn=$SSH_TXN
     exec 8> "$STATE_DIR/firewall.lock"
     flock -x 8 || return 1
-    [[ $(cat "$STATE_DIR/pending") == "$txn" ]] || return 1
     bash "$SSH_HELPER" --apply-ssh-listener "$NEW_SSH_PORT" "$txn" 9>&- || return 1
-    detect_ssh_port || return 1
+    iptables-restore -w 10 --noflush < "$txn/candidate.v4.owned" || return 1
+    ip6tables-restore -w 10 --noflush < "$txn/candidate.v6.owned" || return 1
+    persist_firewall "$txn" "$txn/firewall.conf" || return 1
     if [[ "$MOD_FAIL2BAN" == true ]] || systemctl is-active --quiet fail2ban; then
-        touch "$txn/sshd-jail.changed" || return 1
-        configure_fail2ban_after_external refresh-ports || return 1
-        log_info "fail2ban 已重新读取 SSH 端口：${SSH_PORTS[*]}"
-    else
-        log_warn 'fail2ban 当前未运行，未执行重载'
+        configure_fail2ban_after_external refresh-ports || {
+            log_error "SSH 端口 $NEW_SSH_PORT 已生效，但 Fail2ban 更新失败"
+            return 1
+        }
     fi
-    touch "$txn/ssh-ready" || return 1
-    log_warn "请在回滚计时结束前从 SSH 端口 $NEW_SSH_PORT 登录，再运行：bash $INITION_SCRIPT --confirm-firewall"
+    log_info "SSH 端口 $NEW_SSH_PORT 已生效；新连接请使用该端口"
 )
 
 show_status() {
@@ -1837,7 +1830,7 @@ do_uninstall() {
 run_step() {
     local label="$1"; shift
     log_step "$label"
-    if "$@"; then log_info "通过：$label"; else log_error "失败：$label；已停止（防火墙回滚计时仍生效）"; return 1; fi
+    if "$@"; then log_info "通过：$label"; else log_error "失败：$label；已停止"; return 1; fi
 }
 
 # [缺陷5] 中文完成摘要：汇总关键结果与需要人工跟进的项。
@@ -1845,18 +1838,14 @@ print_completion_summary() {
     local pending_msg f2b_state tz fdmax svc_msg
     if [[ -f "$STATE_DIR/pending" ]]; then
         pending_msg=$(cat "$STATE_DIR/pending")
-        if [[ -f "$pending_msg/ssh-port" ]]; then
-            pending_msg+="（请从端口 $(cat "$pending_msg/ssh-port") 登录后执行 --confirm-firewall，超时自动回滚）"
-        else
-            pending_msg+="（验证新 SSH 连接后执行 --confirm-firewall，超时自动回滚）"
-        fi
+        pending_msg+="（验证新 SSH 连接后执行 --confirm-firewall，超时自动回滚）"
     else
         pending_msg="无待确认事务"
     fi
     if [[ "${MOD_FAIL2BAN:-false}" == true ]]; then
         f2b_state="运行中（nftables 双栈封禁 IPv4+IPv6，已校验）"
     elif systemctl is-active --quiet fail2ban; then
-        f2b_state="运行中（本次未处理）"
+        f2b_state="运行中"
     else
         f2b_state="未运行"
     fi
@@ -1875,7 +1864,7 @@ print_completion_summary() {
     printf '\n════════════════════════════════════════════\n'
     printf '  inition 执行完成摘要\n'
     printf '════════════════════════════════════════════\n'
-    printf '  SSH 端口：        %s（已保留原有端口）\n' "${SSH_PORTS[*]:-未检测}"
+    printf '  SSH 端口：        %s\n' "${NEW_SSH_PORT:-${SSH_PORTS[*]:-未检测}}"
     printf '  防火墙事务：      %s\n' "$pending_msg"
     printf '  fail2ban：        %s\n' "$f2b_state"
     printf '  fs.file-max：     %s\n' "$fdmax"
@@ -1887,7 +1876,7 @@ print_completion_summary() {
 
 main() {
     [[ "$ACTION" != help ]] || return 0
-    local NEW_SSH_PORT='' ADOPT_SSH_PORT=false
+    local NEW_SSH_PORT='' ADOPT_SSH_PORT=false SSH_TXN=''
     check_root
     load_config || return 1
     local SSH_HELPER="${SSH_PORT_HELPER:-$DEFAULT_SSH_HELPER}"
@@ -1910,6 +1899,7 @@ main() {
         install -d -m 700 "$STATE_DIR" /var/backups/inition || return 1
         exec 9> "$STATE_DIR/apply.lock"; flock -n 9 || { log_error '已有另一个 apply 正在运行'; return 1; }
     fi
+    if [[ -n ${REQUESTED_SSH_PORT:-} && -z "$MODULES_OVERRIDE" ]]; then MODULES_OVERRIDE=ssh-port; fi
     if [[ -n "$MODULES_OVERRIDE" ]]; then
         MOD_UPDATE=false MOD_BASIC_TOOLS=false MOD_CUSTOM_TOOLS=false MOD_RSYSLOG=false MOD_FIREWALL=false MOD_IPV6_FIREWALL=false MOD_FAIL2BAN=false MOD_EXTERNAL_SCRIPT=false MOD_SSH_PORT=false MOD_SYSCTL=false MOD_SWAP=false MOD_TIMEZONE=false MOD_BLOCK_SUBNETS=false
         local module
@@ -1924,11 +1914,16 @@ main() {
         done
     elif [[ "$INTERACTIVE_MODE" == true && -t 0 ]]; then show_main_menu; fi
     detect_ssh_port || return 1
+    if [[ -n ${REQUESTED_SSH_PORT:-} ]]; then MOD_SSH_PORT=true; fi
     if [[ "${MOD_SSH_PORT:-false}" == true ]]; then
         if [[ "$DRY_RUN" == true ]]; then
-            log_dry '交互执行时询问新 SSH 端口，先放行双栈防火墙再更新监听'
+            log_dry '直接替换 SSH 监听与防火墙端口，无需确认'
         else
-            prompt_ssh_port || return 1
+            if [[ -n ${REQUESTED_SSH_PORT:-} ]]; then
+                select_ssh_port "$REQUESTED_SSH_PORT" || return 1
+            else
+                prompt_ssh_port || return 1
+            fi
             if [[ -n "$NEW_SSH_PORT" && ( -e "$STATE_DIR/pending" || -e "$STATE_DIR/ssh-pending" ) ]]; then
                 log_error '已有待确认的防火墙或 SSH 事务，请先处理或等待回滚'
                 return 1
@@ -1957,7 +1952,7 @@ main() {
         run_step firewall firewall_transaction || return 1
     fi
     if [[ -n "$NEW_SSH_PORT" ]]; then
-        run_step ssh-port finish_ssh_migration || { rollback_iptables; return 1; }
+        run_step ssh-port finish_ssh_migration || { log_error "请检查 SSH 监听和防火墙，备份：$SSH_TXN"; return 1; }
     elif [[ "$MOD_FAIL2BAN" == true ]]; then
         run_step fail2ban-config configure_fail2ban_after_external || return 1
     fi

@@ -25,7 +25,7 @@ inition_installer=$(wget -qO- https://raw.githubusercontent.com/Lee-Bluce/initio
 /opt/inition/inition --dry-run --non-interactive --modules firewall
 ```
 
-交互菜单的“全部执行”和“修改 SSH 端口”都会询问新端口。迁移期间临时保留新旧端口。从新端口成功登录后，在回滚期限内运行 `/opt/inition/inition --confirm-firewall`。确认成功后只保留所选 SSH 端口，防火墙和 Fail2ban 同步更新。
+交互菜单的“全部执行”和“修改 SSH 端口”都会询问新端口，也可运行 `sudo /opt/inition/inition network --ssh-port 12748`。脚本直接用新端口替换旧监听，验证后更新 IPv4、IPv6 防火墙和已启用的 Fail2ban。已有 SSH 会话通常会保持，新登录只使用新端口。改端口无需倒计时或二次确认。单独应用防火墙时仍使用 `--confirm-firewall`。
 
 ## 项目结构
 
