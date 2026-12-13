@@ -1226,6 +1226,12 @@ firewall_transaction() {
         log_error '检测到 UFW 已启用：需显式迁移，拒绝绕过'; return 1
     fi
     if systemctl is-active --quiet firewalld; then log_error '检测到 firewalld 已启用：需显式迁移'; return 1; fi
+    # nftables.service 会在启动/停止时执行 flush ruleset，清空 inition 与 Fail2ban 的 nft 规则集。
+    if systemctl is-active --quiet nftables 2>/dev/null || systemctl is-enabled --quiet nftables 2>/dev/null; then
+        log_error '检测到 nftables.service 已启用：它会刷新整个 nft 规则集并与 inition、Fail2ban 冲突'
+        log_error '请先执行 systemctl disable --now nftables 后再运行（本项目只需要 nft 命令，不需要该服务）'
+        return 1
+    fi
     install_iptables_legacy || return 1
     detect_ssh_port || return 1
     local txn id
@@ -1455,7 +1461,13 @@ ROTATE
 
 install_fail2ban() {
     local -a packages=(fail2ban)
-    [[ "$F2B_BANACTION" != nftables* ]] || packages+=(nftables)
+    if [[ "$F2B_BANACTION" == nftables* ]]; then
+        if systemctl is-active --quiet nftables 2>/dev/null || systemctl is-enabled --quiet nftables 2>/dev/null; then
+            log_error 'nftables.service 已启用，会 flush 整个 nft 规则集并与 Fail2ban 冲突；请先禁用后再运行'
+            return 1
+        fi
+        packages+=(nftables)
+    fi
     install_packages "${packages[@]}"
 }
 

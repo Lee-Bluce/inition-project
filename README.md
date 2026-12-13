@@ -37,7 +37,7 @@ inition_installer=$(wget -qO- https://raw.githubusercontent.com/Lee-Bluce/initio
 
 内置工具使用 bandwhich v0.23.1 和 tcping v2.8.0 的上游发布版。[bandwhich](https://github.com/imsnif/bandwhich/releases/tag/v0.23.1) · [tcping](https://github.com/pouriyajamshidi/tcping/releases/tag/v2.8.0)
 
-Debian 13 使用 Fail2ban 的 `nftables` 动作。脚本会补齐 `nft` 依赖，并分别检查 SSH jail 的 IPv4 和 IPv6 封禁集合及对应规则。
+Debian 13 使用 Fail2ban 的 `nftables` 动作。脚本会补齐 `nft` 依赖，并分别检查 SSH jail 的 IPv4 和 IPv6 封禁集合及对应规则。Debian 13 上 `iptables` 本身就是 `iptables-nft`，与 `nft` 共用同一个内核 `nf_tables` 规则集，因此不存在两套防火墙；脚本也不会切换到 `iptables-legacy`。若检测到 `nftables.service` 被启用（它会 `flush ruleset` 清空 Fail2ban 规则），脚本会拒绝执行并提示先停用。
 
 ## 构建与校验
 
