@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+project_dir=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+
+case "${1:-}" in
+    -h|--help)
+        printf '%s\n\n' '运行 ./inition network --help 查看 SSH 与 Netplan 助手选项。'
+        exec bash "$project_dir/runtime/inition.sh" --help
+        ;;
+    network)
+        shift
+        exec bash "$project_dir/runtime/Linux_tools.sh" "$@"
+        ;;
+esac
+
+if (( $# == 0 )) && [[ ! -t 0 ]]; then
+    printf '%s\n' '交互菜单需要终端。运行 ./inition --help 查看命令行选项。' >&2
+    exit 2
+fi
+
+exec bash "$project_dir/runtime/inition.sh" "$@"

@@ -1,3 +1,1049 @@
+#!/bin/bash
+
+# ═══════════════════════════════════════════════════════════════
+#  Linux系统安全配置脚本 - 安全事务版 v2.1
+#  功能：系统检测、防火墙配置、端口管理、fail2ban配置
+#  针对代理服务器优化，减少对正常流量的影响
+#  兼容Docker，使用iptables-legacy
+# ═══════════════════════════════════════════════════════════════
+#
+#  用法: bash inition.sh [选项]
+#    --dry-run       模拟运行，不实际修改系统
+#    --uninstall     卸载/还原所有配置
+#    --non-interactive  非交互模式，使用默认配置全部执行
+#    --help          显示帮助信息
+#
+# ═══════════════════════════════════════════════════════════════
+
+# 不使用 set -e，避免与 || true 模式冲突导致意外退出
+# set -u: 引用未定义变量时报错；pipefail: 管道中任意命令失败都记录退出码
+set -uo pipefail
+
+# ═══════════════════════════════════════════════════════════════
+# [A1] 可配置变量 - 根据需要修改以下参数
+# ═══════════════════════════════════════════════════════════════
+
+# --- 网络端口配置 ---
+SSH_PORT="22"                          # 默认SSH端口（稍后动态检测覆盖）
+OPEN_TCP_PORTS=(12748 80 443 5222 7777 8080 8007)  # 需要开放的TCP端口
+MANAGEMENT_PORTS=(8006)                # 管理端口（应用DDoS防护）
+FTP_PORTS=(20 21)                      # FTP端口
+FTP_PASSIVE_RANGE="30000:31000"        # FTP被动模式端口范围
+HIGH_PORT_START=10000                  # 高端口范围起始
+HIGH_PORT_END=65535                    # 高端口范围结束
+
+# --- DDoS 防护参数 ---
+DDOS_WINDOW=300                        # 检测窗口（秒）
+DDOS_THRESHOLD=100                     # 窗口内最大新连接数
+
+# --- fail2ban 配置 ---
+F2B_MAXRETRY=5                         # 最大重试次数
+F2B_FINDTIME=600                       # 查找窗口（秒）
+F2B_BANTIME=-1                         # 封禁时长（-1=永久）
+F2B_WHITELIST="127.0.0.1/8 ::1"       # 默认白名单
+F2B_WHITELIST_FILE="/etc/fail2ban/whitelist.local"  # 额外白名单文件路径
+F2B_BANACTION="nftables-multiport"     # 封禁方式：nftables-multiport(默认,单条 inet 规则同时封 IPv4+IPv6)|iptables-multiport(仅 IPv4)|iptables-allports
+F2B_JAILS_EXTRA=()                     # [F8] 额外启用的 jail（可加: nginx-http-auth postfix recidive）；默认留空，仅在安装对应服务后再填入
+
+# --- 恶意网段封禁 ---
+BAD_SUBNET_THRESHOLD=10                # 超过此次数失败登录的 /24 网段将被封禁
+
+# --- 基础工具列表 ---
+BASIC_TOOLS_APT=(btop net-tools curl wget mtr-tiny traceroute)  # [Q7] 改为数组，避免分词歧义
+BASIC_TOOLS_YUM=(btop net-tools curl wget mtr traceroute)
+
+# --- 自定义二进制工具 [name]=url ---
+CUSTOM_TOOL_NAMES=("bandwhich" "tcping")
+CUSTOM_TOOL_URLS=(
+    "https://dl.lierye.shop/BAK/bandwhich"
+    "https://dl.lierye.shop/Tools/tcping"
+)
+CUSTOM_TOOLS_DIR="/usr/local/bin"
+
+# --- 外部脚本 ---
+EXTERNAL_SCRIPT_URL="https://dl.lierye.shop/Tools/Linux_tools.sh"
+EXTERNAL_SCRIPT_SHA256=""              # 留空跳过校验；填入哈希值则启用完整性校验
+EXTERNAL_SCRIPT_MAX_RETRIES=3
+
+# --- 日志配置 ---
+LOG_FILE="/var/log/inition.log"
+
+# --- sysctl 优化 ---
+ENABLE_BBR=true                        # 是否启用 TCP BBR 拥塞控制
+ENABLE_ZRAM=true                       # [F6] 内存 ≤ 2GB 时优先使用 zram 替代 swapfile（压缩内存，延迟更低）
+
+# --- 时区配置 ---
+DEFAULT_TIMEZONE="Asia/Shanghai"       # 内网IP或检测失败时的默认时区
+
+# ═══════════════════════════════════════════════════════════════
+# 运行模式（由命令行参数设置）
+# ═══════════════════════════════════════════════════════════════
+DRY_RUN=false
+UNINSTALL_MODE=false
+INTERACTIVE_MODE=true
+
+# 模块开关（默认全开，交互菜单可调整）
+MOD_UPDATE=true
+MOD_BASIC_TOOLS=true
+MOD_CUSTOM_TOOLS=true
+MOD_RSYSLOG=true
+MOD_FIREWALL=true
+MOD_IPV6_FIREWALL=true
+MOD_FAIL2BAN=true
+MOD_EXTERNAL_SCRIPT=true
+MOD_SYSCTL=true
+MOD_SWAP=true
+MOD_TIMEZONE=true
+MOD_BLOCK_SUBNETS=false                # 默认不执行，需用户确认
+
+# ═══════════════════════════════════════════════════════════════
+# 颜色定义
+# ═══════════════════════════════════════════════════════════════
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+BLUE='\033[0;34m'
+CYAN='\033[0;36m'
+MAGENTA='\033[0;35m'
+BOLD='\033[1m'
+DIM='\033[2m'
+NC='\033[0m'
+
+# ═══════════════════════════════════════════════════════════════
+# 进度跟踪 [E1]
+# ═══════════════════════════════════════════════════════════════
+TOTAL_STEPS=0
+CURRENT_STEP=0
+
+# ═══════════════════════════════════════════════════════════════
+# 回滚数据 [C1]
+# ═══════════════════════════════════════════════════════════════
+IPTABLES_BACKUP_FILE=""
+IP6TABLES_BACKUP_FILE=""
+
+# ═══════════════════════════════════════════════════════════════
+# OS / 包管理器（由 detect_os 设置）
+# ═══════════════════════════════════════════════════════════════
+OS=""
+PACKAGE_MANAGER=""
+
+# ═══════════════════════════════════════════════════════════════
+# 帮助信息与参数解析 [A3] [E4]
+# ═══════════════════════════════════════════════════════════════
+log_to_file() {
+    local msg="[$(date '+%Y-%m-%d %H:%M:%S')] $1"
+    echo "$msg" >> "$LOG_FILE" 2>/dev/null
+}
+
+log_info() {
+    echo -e "${GREEN}[INFO]${NC} $1"
+    log_to_file "[INFO] $1"
+}
+
+log_warn() {
+    echo -e "${YELLOW}[WARN]${NC} $1"
+    log_to_file "[WARN] $1"
+}
+
+log_error() {
+    echo -e "${RED}[ERROR]${NC} $1"
+    log_to_file "[ERROR] $1"
+}
+
+log_step() {
+    echo -e "${BLUE}[STEP]${NC} $1"
+    log_to_file "[STEP] $1"
+}
+
+log_dry() {
+    echo -e "${MAGENTA}[DRY-RUN]${NC} $1"
+    log_to_file "[DRY-RUN] $1"
+}
+
+# ═══════════════════════════════════════════════════════════════
+# 进度显示 [E1]
+# ═══════════════════════════════════════════════════════════════
+init_progress() {
+    TOTAL_STEPS=$1
+    CURRENT_STEP=0
+}
+
+advance_step() {
+    local desc="$1"
+    ((CURRENT_STEP++))
+    # [Q5] 防止除零
+    local pct=0
+    [[ "$TOTAL_STEPS" -gt 0 ]] && pct=$((CURRENT_STEP * 100 / TOTAL_STEPS))
+    # 生成进度条
+    local bar_len=25
+    local filled=$((pct * bar_len / 100))
+    local empty=$((bar_len - filled))
+    local bar=""
+    local i
+    for ((i=0; i<filled; i++)); do bar+="█"; done
+    for ((i=0; i<empty; i++)); do bar+="░"; done
+    echo ""
+    echo -e "${CYAN}━━━━ [ ${bar} ] ${pct}%  (${CURRENT_STEP}/${TOTAL_STEPS}) ${BOLD}${desc}${NC} ${CYAN}━━━━${NC}"
+    log_to_file "[PROGRESS ${CURRENT_STEP}/${TOTAL_STEPS}] ${desc}"
+}
+
+# ═══════════════════════════════════════════════════════════════
+# Dry-run 执行包装器 [A3]
+# 仅用于会修改系统状态的命令；只读/检测命令不需要包装
+# ═══════════════════════════════════════════════════════════════
+execute() {
+    if [[ "$DRY_RUN" == true ]]; then
+        log_dry "  $*"
+        return 0
+    fi
+    "$@"
+}
+
+# ═══════════════════════════════════════════════════════════════
+# 回滚机制 [C1]
+# ═══════════════════════════════════════════════════════════════
+check_network() {
+    log_step "检测网络连通性..."
+
+    local test_urls=("https://dl.lierye.shop" "https://www.baidu.com" "https://www.google.com")
+
+    for url in "${test_urls[@]}"; do
+        if curl -fsSL --connect-timeout 5 --max-time 10 -o /dev/null "$url" 2>/dev/null; then
+            log_info "网络连通性正常 (${url})"
+            return 0
+        fi
+    done
+
+    # 备选方案：用 ping 测试
+    if ping -c 1 -W 3 8.8.8.8 &>/dev/null; then
+        log_warn "HTTPS 访问受限但网络可达，部分下载功能可能失败"
+        return 0
+    fi
+
+    # [F9] 最小化镜像可能既无 curl/wget 也无 ping（本脚本会稍后安装它们），改用 DNS 解析检测
+    if ! command -v curl &>/dev/null && ! command -v wget &>/dev/null; then
+        log_warn "未安装 curl/wget，改用 DNS 解析检测网络..."
+        if getent hosts "deb.debian.org" &>/dev/null || getent hosts "dl.lierye.shop" &>/dev/null; then
+            log_info "DNS 解析正常，继续执行（安装基础工具后网络能力会自动恢复）"
+            return 0
+        fi
+    fi
+
+    log_error "网络连通性检测失败，无法访问外部资源"
+    log_error "请检查网络连接或 DNS 配置后重试"
+    return 1
+}
+
+# ═══════════════════════════════════════════════════════════════
+# [A2] 通用二进制文件下载安装函数（消除重复代码）
+# ═══════════════════════════════════════════════════════════════
+download_and_install_binary() {
+    local name="$1"
+    local url="$2"
+    local dest="${3:-$CUSTOM_TOOLS_DIR}"
+
+    log_info "下载并安装 ${name}..."
+
+    # 检查是否已安装 [C3]
+    if command -v "$name" &>/dev/null; then
+        log_info "✓ ${name} 已安装，跳过"
+        return 0
+    fi
+
+    # [Q8] 使用 mktemp 生成唯一临时文件，避免并发冲突
+    local tmp_file
+    tmp_file=$(mktemp "/tmp/inition_bin_XXXXXX") || { log_warn "mktemp 失败，跳过 ${name}"; return 1; }
+
+    # 选择下载工具
+    if command -v wget &>/dev/null; then
+        execute wget -q -O "$tmp_file" "$url"
+    elif command -v curl &>/dev/null; then
+        execute curl -fsSL -o "$tmp_file" "$url"
+    else
+        log_warn "没有可用的下载工具（wget/curl），跳过 ${name}"
+        return 1
+    fi
+
+    if [[ "$DRY_RUN" == true ]]; then
+        return 0
+    fi
+
+    if [[ -f "$tmp_file" ]]; then
+        chmod +x "$tmp_file"
+        mv "$tmp_file" "${dest}/${name}"
+        if command -v "$name" &>/dev/null; then
+            log_info "✓ ${name} 安装成功"
+        else
+            log_warn "${name} 已放置到 ${dest}/ 但可能无法执行"
+        fi
+    else
+        log_warn "${name} 下载失败"
+        return 1
+    fi
+}
+
+# ═══════════════════════════════════════════════════════════════
+# 基础检查与检测函数
+# ═══════════════════════════════════════════════════════════════
+check_root() {
+    if [[ $EUID -ne 0 ]]; then
+        log_error "此脚本需要root权限运行"
+        exit 1
+    fi
+}
+
+detect_os() {
+    log_step "检测操作系统类型..."
+
+    # [Q1/F5] 优先使用标准 /etc/os-release
+    if [[ -f /etc/os-release ]]; then
+        # shellcheck source=/dev/null
+        source /etc/os-release
+        local os_id="${ID:-unknown}"
+        local os_id_like="${ID_LIKE:-}"
+
+        case "${os_id,,}" in
+            ubuntu)
+                OS="ubuntu"; PACKAGE_MANAGER="apt" ;;
+            debian)
+                OS="debian"; PACKAGE_MANAGER="apt" ;;
+            centos)
+                OS="centos"; PACKAGE_MANAGER="yum" ;;
+            rhel)
+                OS="rhel"; PACKAGE_MANAGER="yum" ;;
+            almalinux|alma)
+                OS="almalinux"; PACKAGE_MANAGER="dnf" ;;
+            rocky)
+                OS="rocky"; PACKAGE_MANAGER="dnf" ;;
+            fedora)
+                OS="fedora"; PACKAGE_MANAGER="dnf" ;;
+            opensuse*|sles)
+                OS="opensuse"; PACKAGE_MANAGER="zypper"
+                log_warn "openSUSE/SLES 支持为实验性，部分功能可能受限"
+                ;;
+            *)
+                # 通过 ID_LIKE 兼容衍生发行版
+                if [[ "$os_id_like" =~ rhel|centos|fedora ]]; then
+                    OS="$os_id"; PACKAGE_MANAGER="dnf"
+                    log_warn "未知RHEL系发行版 ($os_id)，使用 dnf 模式"
+                elif [[ "$os_id_like" =~ debian|ubuntu ]]; then
+                    OS="$os_id"; PACKAGE_MANAGER="apt"
+                    log_warn "未知Debian系发行版 ($os_id)，使用 apt 模式"
+                else
+                    log_error "不支持的操作系统: $os_id (ID_LIKE: ${os_id_like:-无})"
+                    exit 1
+                fi
+                ;;
+        esac
+    else
+        # 降级兼容：极老系统无 os-release 文件
+        if [[ -f /etc/redhat-release ]]; then
+            if grep -q "CentOS" /etc/redhat-release; then
+                OS="centos"; PACKAGE_MANAGER="yum"
+            elif grep -q "Red Hat" /etc/redhat-release; then
+                OS="rhel"; PACKAGE_MANAGER="yum"
+            else
+                log_error "无法识别的 RedHat 系发行版"; exit 1
+            fi
+        elif [[ -f /etc/debian_version ]]; then
+            OS="debian"; PACKAGE_MANAGER="apt"
+        else
+            log_error "无法读取 /etc/os-release，不支持的操作系统"; exit 1
+        fi
+    fi
+
+    log_info "检测到操作系统: $OS (包管理器: $PACKAGE_MANAGER)"
+}
+
+update_system() {
+    log_step "更新系统包管理器..."
+
+    case $PACKAGE_MANAGER in
+        "yum")
+            log_info "正在执行 yum update..."
+            execute yum update -y
+            ;;
+        "dnf")  # [F5] AlmaLinux / Rocky / Fedora
+            log_info "正在执行 dnf update..."
+            execute dnf update -y
+            ;;
+        "apt")
+            # [Q4] 修复: apt update 不需要 -y；upgrade 才需要
+            log_info "正在执行 apt update + upgrade..."
+            execute apt-get update
+            execute apt-get upgrade -y
+            ;;
+        "zypper")  # [F5] openSUSE
+            log_info "正在执行 zypper update..."
+            execute zypper --non-interactive update
+            ;;
+    esac
+
+    log_info "系统包管理器更新完成"
+}
+
+# ═══════════════════════════════════════════════════════════════
+# [F9] 软件包安装健壮性：单包缺失不再拖垮整批安装
+# ═══════════════════════════════════════════════════════════════
+
+# 包管理器整批安装时，只要有一个包在源中不存在就会整体失败
+# （典型: Debian 13 已移除 neofetch）。这里先逐包探测可用性。
+package_available() {
+    local pkg="$1"
+
+    case $PACKAGE_MANAGER in
+        "apt")
+            apt-cache show "$pkg" >/dev/null 2>&1
+            ;;
+        "yum"|"dnf")
+            "$PACKAGE_MANAGER" info "$pkg" >/dev/null 2>&1 && return 0
+            "$PACKAGE_MANAGER" list available "$pkg" >/dev/null 2>&1
+            ;;
+        "zypper")
+            zypper --non-interactive search --match-exact --type package "$pkg" 2>/dev/null | grep -q .
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+package_installed() {
+    local pkg="$1"
+
+    case $PACKAGE_MANAGER in
+        "apt")
+            dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null | grep -q "install ok installed"
+            ;;
+        "yum"|"dnf"|"zypper")
+            rpm -q "$pkg" >/dev/null 2>&1
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+# 安装软件包：跳过源中不存在的包；整批失败后逐个重试，定位真正失败的包
+install_packages() {
+    local -a wanted=("$@")
+    local -a available=()
+    local -a skipped=()
+    local -a failed=()
+    local -a install_cmd=()
+    local pkg
+
+    case $PACKAGE_MANAGER in
+        "apt") install_cmd=(apt-get install -y) ;;
+        "yum") install_cmd=(yum install -y) ;;
+        "dnf") install_cmd=(dnf install -y) ;;
+        "zypper") install_cmd=(zypper --non-interactive install) ;;
+        *)
+            log_warn "未知的包管理器，跳过安装: ${wanted[*]}"
+            return 1
+            ;;
+    esac
+
+    for pkg in "${wanted[@]}"; do
+        package_installed "$pkg" && continue
+        if package_available "$pkg"; then
+            available+=("$pkg")
+        else
+            skipped+=("$pkg")
+        fi
+    done
+
+    if ((${#skipped[@]})); then
+        log_warn "以下软件包在当前软件源中不存在，已跳过（不影响其他工具安装）: ${skipped[*]}"
+    fi
+
+    if ((${#available[@]} == 0)); then
+        log_info "所需软件包均已安装或无可用候选，跳过安装命令"
+        return 0
+    fi
+
+    if execute "${install_cmd[@]}" "${available[@]}"; then
+        return 0
+    fi
+
+    log_warn "整批安装失败，改为逐个安装以定位问题包..."
+    for pkg in "${available[@]}"; do
+        if package_installed "$pkg"; then
+            continue
+        fi
+        execute "${install_cmd[@]}" "$pkg" || failed+=("$pkg")
+    done
+
+    if ((${#failed[@]})); then
+        log_error "以下软件包安装失败: ${failed[*]}"
+        log_warn "  => 可用 '${install_cmd[*]} ${failed[0]}' 手动复现具体报错"
+        return 1
+    fi
+
+    return 0
+}
+
+# 系统信息展示工具：neofetch 已在上游归档，Debian 12+ 起从源中移除，改用 fastfetch
+install_fetch_tool() {
+    if command -v neofetch &>/dev/null || command -v fastfetch &>/dev/null; then
+        log_info "系统信息工具已就绪 ($(command -v neofetch 2>/dev/null || command -v fastfetch))"
+        return 0
+    fi
+
+    if package_available fastfetch; then
+        log_info "安装系统信息工具 fastfetch（neofetch 的源内替代品）..."
+        install_packages fastfetch && command -v fastfetch &>/dev/null && return 0
+    fi
+
+    log_info "软件源中无 fastfetch，尝试拉取 neofetch 最终发布版..."
+    local tmp_file
+    tmp_file=$(mktemp "/tmp/inition_neofetch_XXXXXX") || return 1
+    if command -v curl &>/dev/null; then
+        execute curl -fsSL -o "$tmp_file" https://raw.githubusercontent.com/dylanaraps/neofetch/master/neofetch || true
+    elif command -v wget &>/dev/null; then
+        execute wget -q -O "$tmp_file" https://raw.githubusercontent.com/dylanaraps/neofetch/master/neofetch || true
+    fi
+
+    if [[ "$DRY_RUN" == true ]]; then
+        return 0
+    fi
+
+    if [[ -s "$tmp_file" ]] && head -1 "$tmp_file" 2>/dev/null | grep -q '^#!/'; then
+        chmod +x "$tmp_file"
+        mv "$tmp_file" /usr/local/bin/neofetch
+        log_info "✓ 已安装 neofetch 到 /usr/local/bin"
+    else
+        rm -f "$tmp_file"
+        log_warn "neofetch/fastfetch 均不可用（GitHub 可能不可达），不影响其他工具"
+        return 1
+    fi
+}
+
+# ═══════════════════════════════════════════════════════════════
+# 安装基础工具 [C3 幂等]
+# ═══════════════════════════════════════════════════════════════
+install_basic_tools() {
+    log_step "安装基础工具..."
+
+    # [Q7] 使用数组定义工具列表，避免字符串分词歧义
+    # [F9] neofetch 已从 Debian 12+ 源中移除，不再混入批量安装列表
+    local extra_tools_yum=(iputils tcpdump nmap python3 python3-pip)
+    local extra_tools_apt=(iputils-ping tcpdump nmap python3 python3-pip)
+    local extra_tools_dnf=(iputils tcpdump nmap python3 python3-pip)
+
+    case $PACKAGE_MANAGER in
+        "yum")
+            # CentOS/RHEL 需要 EPEL 源来安装 btop, pip 等
+            if ! yum repolist 2>/dev/null | grep -qi epel; then
+                log_info "安装 EPEL 源（部分工具与 pip 依赖）..."
+                execute yum install -y epel-release || log_warn "EPEL源安装异常，可能影响部分工具获取，继续执行..."
+            fi
+            log_info "正在安装与更新基础工具集 (YUM)..."
+            install_packages "${BASIC_TOOLS_YUM[@]}" "${extra_tools_yum[@]}" || log_warn "YUM 部分工具安装失败，详见上方日志"
+            ;;
+        "dnf")  # [F5] AlmaLinux / Rocky / Fedora
+            if ! dnf repolist 2>/dev/null | grep -qi epel; then
+                log_info "安装 EPEL 源..."
+                execute dnf install -y epel-release || log_warn "EPEL源安装异常，继续执行..."
+            fi
+            log_info "正在安装与更新基础工具集 (DNF)..."
+            install_packages "${BASIC_TOOLS_YUM[@]}" "${extra_tools_dnf[@]}" || log_warn "DNF 部分工具安装失败，详见上方日志"
+            ;;
+        "apt")
+            log_info "正在安装与更新基础工具集 (APT)..."
+            install_packages "${BASIC_TOOLS_APT[@]}" "${extra_tools_apt[@]}" || log_warn "APT 部分工具安装失败，详见上方日志"
+            ;;
+        "zypper")  # [F5] openSUSE
+            log_info "正在安装与更新基础工具集 (ZYPPER)..."
+            install_packages btop net-tools curl wget mtr traceroute tcpdump nmap python3 python3-pip || log_warn "ZYPPER 部分工具安装失败"
+            ;;
+        *)
+            log_warn "未知的包管理器，跳过基础工具自动安装"
+            ;;
+    esac
+
+    # 系统信息工具（neofetch 已从 Debian 12+ 源中移除，回退 fastfetch）
+    install_fetch_tool
+
+    # 验证安装结果与反馈调试参数
+    log_info "验证工具可用性..."
+    
+    # 验证列表新增 python3 和 pip3
+    local tools=("btop" "netstat" "curl" "wget" "mtr" "traceroute" "neofetch" "ping" "tcpdump" "nmap" "python3" "pip3")
+    local pkg_apt=("btop" "net-tools" "curl" "wget" "mtr-tiny" "traceroute" "fastfetch" "iputils-ping" "tcpdump" "nmap" "python3" "python3-pip")
+    local pkg_yum=("btop" "net-tools" "curl" "wget" "mtr" "traceroute" "fastfetch" "iputils" "tcpdump" "nmap" "python3" "python3-pip")
+
+    for i in "${!tools[@]}"; do
+        local cmd="${tools[$i]}"
+
+        # [F9] 系统信息工具已由 install_fetch_tool 处理，neofetch/fastfetch 任一存在即可
+        if [[ "$cmd" == "neofetch" ]] && { command -v neofetch &>/dev/null || command -v fastfetch &>/dev/null; }; then
+            log_info "✓ 工具已就绪: $(command -v neofetch 2>/dev/null || command -v fastfetch)"
+            continue
+        fi
+
+        if command -v "$cmd" &>/dev/null; then
+            log_info "✓ 工具已就绪: $cmd"
+        else
+            # 提取对应的包名生成调试命令
+            local debug_pkg=""
+            local debug_cmd=""
+            if [[ "$PACKAGE_MANAGER" == "yum" ]]; then
+                debug_pkg="${pkg_yum[$i]}"
+                debug_cmd="yum install -y $debug_pkg"
+            elif [[ "$PACKAGE_MANAGER" == "apt" ]]; then
+                debug_pkg="${pkg_apt[$i]}"
+                debug_cmd="apt install -y $debug_pkg"
+            fi
+
+            log_warn "✗ 工具缺失: $cmd"
+            log_warn "  => 调试参数: 请稍后手动执行 '$debug_cmd' 以检查具体报错原因"
+        fi
+    done
+
+    # 针对 Python 输出版本信息，方便你确认更新状态
+    if command -v python3 &>/dev/null; then
+        local py_ver
+        py_ver=$(python3 --version 2>&1)
+        log_info "当前 Python 状态: $py_ver (源内最新)"
+    fi
+    if command -v pip3 &>/dev/null; then
+        local pip_ver
+        pip_ver=$(pip3 --version | awk '{print $2}')
+        log_info "当前 pip 状态: pip $pip_ver"
+    fi
+
+    log_info "基础工具安装流程结束"
+}
+
+# ═══════════════════════════════════════════════════════════════
+# 安装自定义工具 [A2 通用函数] [C3 幂等]
+# ═══════════════════════════════════════════════════════════════
+install_custom_tools() {
+    log_step "安装自定义工具..."
+
+    for i in "${!CUSTOM_TOOL_NAMES[@]}"; do
+        download_and_install_binary "${CUSTOM_TOOL_NAMES[$i]}" "${CUSTOM_TOOL_URLS[$i]}"
+    done
+
+    log_info "自定义工具安装完成"
+}
+
+# ═══════════════════════════════════════════════════════════════
+# 安装并配置rsyslog（确保登录日志正常记录）
+# ═══════════════════════════════════════════════════════════════
+install_and_configure_rsyslog() {
+    log_step "安装并配置rsyslog服务..."
+
+    case $PACKAGE_MANAGER in
+        "yum"|"dnf")
+            log_info "CentOS/RHEL系统通常已预装rsyslog"
+            if ! command -v rsyslogd &>/dev/null; then
+                log_info "安装rsyslog..."
+                install_packages rsyslog || log_warn "rsyslog 安装失败，登录日志可能不完整"
+            fi
+            ;;
+        "apt")
+            if ! command -v rsyslogd &>/dev/null; then
+                log_info "安装rsyslog..."
+                install_packages rsyslog || log_warn "rsyslog 安装失败，登录日志可能不完整"
+            else
+                log_info "rsyslog 已安装"
+            fi
+            ;;
+    esac
+
+    # 启动并启用rsyslog服务
+    log_info "启用并启动rsyslog服务..."
+    execute systemctl enable rsyslog
+    execute systemctl start rsyslog
+
+    # 验证rsyslog服务状态
+    if [[ "$DRY_RUN" != true ]]; then
+        if systemctl is-active --quiet rsyslog; then
+            log_info "rsyslog服务已成功启动"
+        else
+            log_warn "rsyslog服务可能未正常启动，请检查"
+        fi
+    fi
+
+    # 确保日志目录存在
+    if [[ "$DRY_RUN" != true ]]; then
+        case $OS in
+            "ubuntu"|"debian")
+                if [[ ! -f /var/log/auth.log ]]; then
+                    log_info "创建auth.log文件..."
+                    touch /var/log/auth.log
+                    chmod 640 /var/log/auth.log
+                fi
+                ;;
+            "centos"|"rhel")
+                if [[ ! -f /var/log/secure ]]; then
+                    log_info "创建secure日志文件..."
+                    touch /var/log/secure
+                    chmod 600 /var/log/secure
+                fi
+                ;;
+        esac
+    fi
+
+    execute systemctl restart rsyslog
+    log_info "rsyslog配置完成，SSH登录日志将正常记录"
+}
+
+# ═══════════════════════════════════════════════════════════════
+# 清理已有的iptables配置 [C1 备份]
+# ═══════════════════════════════════════════════════════════════
+is_private_ip() {
+    local ip="$1"
+    # RFC 1918 / RFC 6598 / Loopback
+    if [[ "$ip" =~ ^10\. ]] || \
+       [[ "$ip" =~ ^172\.(1[6-9]|2[0-9]|3[01])\. ]] || \
+       [[ "$ip" =~ ^192\.168\. ]] || \
+       [[ "$ip" =~ ^100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\. ]] || \
+       [[ "$ip" =~ ^127\. ]]; then
+        return 0  # 是内网
+    fi
+    return 1  # 不是内网
+}
+
+# 根据 IP 地理位置检测推荐时区
+get_fail2ban_whitelist() {
+    local whitelist="$F2B_WHITELIST"
+
+    # 从白名单文件读取额外 IP
+    if [[ -f "$F2B_WHITELIST_FILE" ]]; then
+        local file_ips
+        file_ips=$(grep -v '^#' "$F2B_WHITELIST_FILE" | grep -v '^[[:space:]]*$' | tr '\n' ' ')
+        if [[ -n "$file_ips" ]]; then
+            whitelist="$whitelist $file_ips"
+            log_info "从白名单文件加载了额外的 IP: $file_ips" >&2
+        fi
+    else
+        log_info "白名单文件 $F2B_WHITELIST_FILE 不存在，仅使用默认白名单" >&2
+        log_info "如需添加白名单 IP，请创建该文件，每行一个 IP/CIDR" >&2
+    fi
+
+    echo "$whitelist"
+}
+
+# ═══════════════════════════════════════════════════════════════
+# [B1] 运行外部脚本（增加 SHA256 完整性校验）
+# ═══════════════════════════════════════════════════════════════
+block_bad_subnets() {
+    log_step "分析SSH登录失败日志并封禁恶意网段..."
+
+    if ! command -v fail2ban-client &>/dev/null; then
+        log_error "fail2ban未安装，无法使用此功能"
+        return 1
+    fi
+
+    if ! systemctl is-active --quiet fail2ban 2>/dev/null; then
+        log_warn "fail2ban服务未运行，尝试启动..."
+        execute systemctl start fail2ban 2>/dev/null || {
+            log_error "无法启动fail2ban服务"
+            return 1
+        }
+    fi
+
+    # 判断日志文件
+    shopt -s nullglob
+    LOG_FILES=()
+    declare -A seen_files=()
+    for candidate in /var/log/auth.log /var/log/auth.log* /var/log/secure /var/log/secure*; do
+        [[ -f "$candidate" ]] || continue
+        if [[ -z "${seen_files[$candidate]:-}" ]]; then
+            LOG_FILES+=("$candidate")
+            seen_files[$candidate]=1
+        fi
+    done
+    shopt -u nullglob
+
+    if [[ ${#LOG_FILES[@]} -eq 0 ]]; then
+        log_warn "未找到 /var/log/auth.log* 或 /var/log/secure*"
+        return 1
+    fi
+
+    log_info "使用日志文件: ${LOG_FILES[*]}"
+
+    # [Q6] 分别提取 IPv4 和 IPv6 失败 IP
+    local FAILED_IPS_V4
+    FAILED_IPS_V4=$(zgrep -h "Failed password" "${LOG_FILES[@]}" 2>/dev/null \
+        | awk '{print $(NF-3)}' \
+        | grep -Eo '([0-9]{1,3}\.){3}[0-9]{1,3}' || true)
+
+    local FAILED_IPS_V6
+    FAILED_IPS_V6=$(zgrep -h "Failed password" "${LOG_FILES[@]}" 2>/dev/null \
+        | awk '{print $(NF-3)}' \
+        | grep -Eo '([0-9a-fA-F]{0,4}:){2,7}[0-9a-fA-F]{0,4}' || true)
+
+    if [[ -z "$FAILED_IPS_V4" ]] && [[ -z "$FAILED_IPS_V6" ]]; then
+        log_info "未发现失败登录记录"
+        return 0
+    fi
+
+    local banned_count=0
+
+    # --- IPv4: 按 /24 分组封禁 ---
+    if [[ -n "$FAILED_IPS_V4" ]]; then
+        local SUBNETS_V4 BAD_SUBNETS_V4
+        SUBNETS_V4=$(echo "$FAILED_IPS_V4" | awk -F. '{print $1"."$2"."$3".0/24"}' | sort | uniq -c | sort -nr)
+        BAD_SUBNETS_V4=$(echo "$SUBNETS_V4" | awk -v threshold="$BAD_SUBNET_THRESHOLD" '$1>threshold {print $1,$2}')
+
+        if [[ -n "$BAD_SUBNETS_V4" ]]; then
+            echo ""
+            echo "以下 IPv4 网段出现超过 $BAD_SUBNET_THRESHOLD 次失败登录（将封禁 /24 网段）："
+            while read -r count subnet; do
+                echo "封禁: $subnet  (${count} 次失败)"
+                log_info "封禁IPv4网段: $subnet"
+                if [[ "$DRY_RUN" == true ]]; then
+                    log_dry "  fail2ban-client set sshd banip $subnet"
+                    ((banned_count++))
+                else
+                    if fail2ban-client set sshd banip "$subnet" 2>/dev/null; then
+                        ((banned_count++))
+                    else
+                        log_warn "封禁IPv4网段 $subnet 失败"
+                    fi
+                fi
+            done <<< "$BAD_SUBNETS_V4"
+        else
+            log_info "IPv4 地址：没有出现超过 $BAD_SUBNET_THRESHOLD 次失败登录的 /24 段"
+        fi
+    fi
+
+    # --- IPv6: 按 /48 分组封禁 ---
+    if [[ -n "$FAILED_IPS_V6" ]]; then
+        local SUBNETS_V6 BAD_SUBNETS_V6
+        # 取 IPv6 地址的前3个十六进制组（/48）
+        SUBNETS_V6=$(echo "$FAILED_IPS_V6" \
+            | awk -F: '{printf "%s:%s:%s::/48\n",$1,$2,$3}' \
+            | sort | uniq -c | sort -nr)
+        BAD_SUBNETS_V6=$(echo "$SUBNETS_V6" | awk -v threshold="$BAD_SUBNET_THRESHOLD" '$1>threshold {print $1,$2}')
+
+        if [[ -n "$BAD_SUBNETS_V6" ]]; then
+            echo ""
+            echo "以下 IPv6 网段出现超过 $BAD_SUBNET_THRESHOLD 次失败登录（将封禁 /48 网段）："
+            while read -r count subnet; do
+                echo "封禁: $subnet  (${count} 次失败)"
+                log_info "封禁IPv6网段: $subnet"
+                if [[ "$DRY_RUN" == true ]]; then
+                    log_dry "  fail2ban-client set sshd banip $subnet"
+                    ((banned_count++))
+                else
+                    if fail2ban-client set sshd banip "$subnet" 2>/dev/null; then
+                        ((banned_count++))
+                    else
+                        log_warn "封禁IPv6网段 $subnet 失败"
+                    fi
+                fi
+            done <<< "$BAD_SUBNETS_V6"
+        else
+            log_info "IPv6 地址：没有出现超过 $BAD_SUBNET_THRESHOLD 次失败登录的 /48 段"
+        fi
+    fi
+
+    echo ""
+    echo "操作完成。已封禁 $banned_count 个网段（包含 IPv4/IPv6）"
+    log_info "本次封禁任务完成，共封禁 $banned_count 个网段"
+}
+
+# ═══════════════════════════════════════════════════════════════
+# [E3] 美化状态显示
+# ═══════════════════════════════════════════════════════════════
+show_main_menu() {
+    echo ""
+    echo -e "${CYAN}╔══════════════════════════════════════════════════╗${NC}"
+    echo -e "${CYAN}║${NC}${BOLD}        请选择要执行的配置模式                  ${NC}${CYAN}║${NC}"
+    echo -e "${CYAN}╠══════════════════════════════════════════════════╣${NC}"
+    echo -e "${CYAN}║${NC}  ${GREEN}1${NC}) 全部执行（推荐）                            ${CYAN}║${NC}"
+    echo -e "${CYAN}║${NC}  ${GREEN}2${NC}) 仅基础安全（防火墙 + fail2ban + 工具）       ${CYAN}║${NC}"
+    echo -e "${CYAN}║${NC}  ${GREEN}3${NC}) 仅系统优化（内核参数 + Swap + 时区）          ${CYAN}║${NC}"
+    echo -e "${CYAN}║${NC}  ${GREEN}4${NC}) 自定义选择                                  ${CYAN}║${NC}"
+    echo -e "${CYAN}║${NC}  ${GREEN}5${NC}) 其他脚本：修改 SSH 端口                    ${CYAN}║${NC}"
+    echo -e "${CYAN}║${NC}  ${GREEN}0${NC}) 退出                                        ${CYAN}║${NC}"
+    echo -e "${CYAN}╚══════════════════════════════════════════════════╝${NC}"
+    echo -ne "${YELLOW}请输入选项 [0-5]: ${NC}"
+    read -r menu_choice
+
+    case $menu_choice in
+        1)
+            log_info "已选择: 全部执行"
+            MOD_SSH_PORT=true
+            ;;
+        2)
+            log_info "已选择: 仅基础安全"
+            MOD_SYSCTL=false
+            MOD_SWAP=false
+            MOD_TIMEZONE=false
+            ;;
+        3)
+            log_info "已选择: 仅系统优化"
+            MOD_UPDATE=false
+            MOD_BASIC_TOOLS=false
+            MOD_CUSTOM_TOOLS=false
+            MOD_RSYSLOG=false
+            MOD_FIREWALL=false
+            MOD_IPV6_FIREWALL=false
+            MOD_FAIL2BAN=false
+            MOD_EXTERNAL_SCRIPT=false
+            MOD_BLOCK_SUBNETS=false
+            ;;
+        4)
+            show_custom_menu
+            ;;
+        5)
+            MOD_UPDATE=false MOD_BASIC_TOOLS=false MOD_CUSTOM_TOOLS=false MOD_RSYSLOG=false
+            MOD_FIREWALL=false MOD_IPV6_FIREWALL=false MOD_FAIL2BAN=false MOD_EXTERNAL_SCRIPT=false
+            MOD_SYSCTL=false MOD_SWAP=false MOD_TIMEZONE=false MOD_BLOCK_SUBNETS=false
+            MOD_SSH_PORT=true
+            ;;
+        0)
+            log_info "用户选择退出"
+            exit 0
+            ;;
+            *)
+            log_error "无效选项，使用默认配置（全部执行）"
+            ;;
+    esac
+}
+
+show_custom_menu() {
+    echo ""
+    echo -e "${CYAN}可选执行模块：${NC}"
+    echo -e "  ${GREEN} 1${NC}) 系统更新"
+    echo -e "  ${GREEN} 2${NC}) 基础工具安装 (btop, net-tools, curl, wget, mtr, traceroute)"
+    echo -e "  ${GREEN} 3${NC}) 自定义工具安装 (bandwhich, tcping)"
+    echo -e "  ${GREEN} 4${NC}) rsyslog 配置"
+    echo -e "  ${GREEN} 5${NC}) 防火墙配置 (iptables IPv4)"
+    echo -e "  ${GREEN} 6${NC}) IPv6 防火墙配置"
+    echo -e "  ${GREEN} 7${NC}) fail2ban 安装与配置"
+    echo -e "  ${GREEN} 8${NC}) 外部脚本执行"
+    echo -e "  ${GREEN} 9${NC}) 内核参数优化 (sysctl + BBR)"
+    echo -e "  ${GREEN}10${NC}) Swap 配置"
+    echo -e "  ${GREEN}11${NC}) 时区 / NTP 配置"
+    echo -e "  ${GREEN}12${NC}) 恶意网段封禁"
+    echo -e "  ${GREEN}13${NC}) 其他脚本：修改 SSH 端口"
+    echo ""
+    echo -e "${YELLOW}请输入要执行的模块编号（空格分隔，直接回车 = 全部执行）：${NC}"
+    read -r selected_modules
+
+    if [[ -z "$selected_modules" ]]; then
+        log_info "未选择，全部执行"
+        return
+    fi
+
+    # 先全部关闭，再按选择打开
+    MOD_UPDATE=false
+    MOD_BASIC_TOOLS=false
+    MOD_CUSTOM_TOOLS=false
+    MOD_RSYSLOG=false
+    MOD_FIREWALL=false
+    MOD_IPV6_FIREWALL=false
+    MOD_FAIL2BAN=false
+    MOD_EXTERNAL_SCRIPT=false
+    MOD_SSH_PORT=false
+    MOD_SYSCTL=false
+    MOD_SWAP=false
+    MOD_TIMEZONE=false
+    MOD_BLOCK_SUBNETS=false
+
+    for num in $selected_modules; do
+        case $num in
+            1)  MOD_UPDATE=true ;;
+            2)  MOD_BASIC_TOOLS=true ;;
+            3)  MOD_CUSTOM_TOOLS=true ;;
+            4)  MOD_RSYSLOG=true ;;
+            5)  MOD_FIREWALL=true ;;
+            6)  MOD_IPV6_FIREWALL=true ;;
+            7)  MOD_FAIL2BAN=true ;;
+            8)  MOD_EXTERNAL_SCRIPT=true ;;
+            9)  MOD_SYSCTL=true ;;
+            10) MOD_SWAP=true ;;
+            11) MOD_TIMEZONE=true ;;
+            12) MOD_BLOCK_SUBNETS=true ;;
+            13) MOD_SSH_PORT=true ;;
+            *)  log_warn "无效编号: $num，跳过" ;;
+        esac
+    done
+
+    # 显示最终选择
+    echo ""
+    log_info "已选择的模块："
+    [[ "$MOD_UPDATE" == true ]] && log_info "  ✓ 系统更新"
+    [[ "$MOD_BASIC_TOOLS" == true ]] && log_info "  ✓ 基础工具安装"
+    [[ "$MOD_CUSTOM_TOOLS" == true ]] && log_info "  ✓ 自定义工具安装"
+    [[ "$MOD_RSYSLOG" == true ]] && log_info "  ✓ rsyslog 配置"
+    [[ "$MOD_FIREWALL" == true ]] && log_info "  ✓ 防火墙配置"
+    [[ "$MOD_IPV6_FIREWALL" == true ]] && log_info "  ✓ IPv6 防火墙"
+    [[ "$MOD_FAIL2BAN" == true ]] && log_info "  ✓ fail2ban"
+    [[ "$MOD_EXTERNAL_SCRIPT" == true ]] && log_info "  ✓ 外部脚本"
+    [[ "$MOD_SYSCTL" == true ]] && log_info "  ✓ 内核参数优化"
+    [[ "$MOD_SWAP" == true ]] && log_info "  ✓ Swap 配置"
+    [[ "$MOD_TIMEZONE" == true ]] && log_info "  ✓ 时区 / NTP"
+    [[ "$MOD_BLOCK_SUBNETS" == true ]] && log_info "  ✓ 恶意网段封禁"
+}
+
+# ═══════════════════════════════════════════════════════════════
+# [E4] 卸载/还原
+# ═══════════════════════════════════════════════════════════════
+count_steps() {
+    local count=0
+    [[ "$MOD_UPDATE" == true ]] && ((count++))
+    [[ "$MOD_BASIC_TOOLS" == true ]] && ((count++))
+    [[ "$MOD_CUSTOM_TOOLS" == true ]] && ((count++))
+    [[ "$MOD_RSYSLOG" == true ]] && ((count++))
+    if [[ "$MOD_FIREWALL" == true ]]; then
+        ((count += 4))  # clean + disable + install + configure
+    fi
+    [[ "$MOD_IPV6_FIREWALL" == true ]] && ((count++))
+    if [[ "$MOD_FAIL2BAN" == true ]]; then
+        ((count += 2))  # clean + install
+    fi
+    [[ "$MOD_EXTERNAL_SCRIPT" == true ]] && ((count++))
+    # SSH port update + fail2ban configure (if firewall or fail2ban enabled)
+    if [[ "$MOD_FIREWALL" == true ]] || [[ "$MOD_FAIL2BAN" == true ]]; then
+        ((count++))  # update ssh port
+    fi
+    [[ "$MOD_FAIL2BAN" == true ]] && ((count++))  # configure fail2ban
+    [[ "$MOD_SYSCTL" == true ]] && ((count++))
+    [[ "$MOD_SWAP" == true ]] && ((count++))
+    [[ "$MOD_TIMEZONE" == true ]] && ((count++))
+    [[ "$MOD_BLOCK_SUBNETS" == true ]] && ((count++))
+    ((count++))  # show_status
+    TOTAL_STEPS=$count
+}
+
+# ═══════════════════════════════════════════════════════════════
+# [S7] 配置日志轮转，防止 /var/log/inition.log 无限增长
+# ═══════════════════════════════════════════════════════════════
+setup_logrotate() {
+    log_step "配置日志轮转规则..."
+
+    if [[ "$DRY_RUN" == true ]]; then
+        log_dry "  写入 /etc/logrotate.d/inition"
+        return 0
+    fi
+
+    cat > /etc/logrotate.d/inition << 'LOGROTATE_EOF'
+/var/log/inition.log {
+    weekly
+    rotate 8
+    compress
+    delaycompress
+    missingok
+    notifempty
+    create 640 root adm
+}
+LOGROTATE_EOF
+
+    chmod 644 /etc/logrotate.d/inition
+    log_info "✓ 日志轮转已配置: 每周轮转，保留8份，自动压缩"
+}
+# ═══════════════════════════════════════════════════════════════
+# 主函数
+# ═══════════════════════════════════════════════════════════════
+
 # inition v2.1 hardened implementations. Sourced by the assembled script.
 CONFIG_FILE="${INITION_CONFIG:-/etc/inition.conf}"
 STATE_DIR="${INITION_STATE_DIR:-/var/lib/inition}"
@@ -19,6 +1065,7 @@ RESTORE_FAMILY=""
 RESTORE_FILE=""
 MODULES_OVERRIDE=""
 INITION_SCRIPT="$(readlink -f "${BASH_SOURCE[0]}")"
+DEFAULT_SSH_HELPER="${INITION_SCRIPT%/*}/Linux_tools.sh"
 
 parse_args() {
     while (($#)); do
@@ -41,7 +1088,7 @@ parse_args() {
 
 show_help() {
     cat <<'HELP'
-inition v2.1：bash inition.sh [--non-interactive] [--dry-run]
+inition v2.1：sudo ./inition [--non-interactive] [--dry-run]
   --config 文件         由 root 拥有的 Bash 配置文件，默认 /etc/inition.conf
   --modules 列表        tools,custom-tools,logging,firewall,fail2ban,sysctl,swap,timezone,update,external,ssh-port,subnets
   --confirm-firewall    在验证了新的 SSH 连接后提交待确认的防火墙
@@ -310,7 +1357,7 @@ save_firewall_settings() {
 finalize_ssh_migration() {
     local txn=$1 port=$2 old
     source "$txn/firewall.conf" || return 1
-    bash "${SSH_PORT_HELPER:-/root/inition-work/Linux_tools.sh}" --finalize-ssh-listener "$port" "$txn" || return 1
+    bash "${SSH_PORT_HELPER:-$DEFAULT_SSH_HELPER}" --finalize-ssh-listener "$port" "$txn" || return 1
     while read -r old; do
         [[ "$old" == "$port" || " ${RETIRED_SSH_PORTS[*]} " == *" $old "* ]] || RETIRED_SSH_PORTS+=("$old")
     done < "$txn/ssh-ports"
@@ -854,16 +1901,17 @@ print_completion_summary() {
 }
 
 main() {
-    local NEW_SSH_PORT='' ADOPT_SSH_PORT=false SSH_HELPER="${SSH_PORT_HELPER:-/root/inition-work/Linux_tools.sh}"
+    [[ "$ACTION" != help ]] || return 0
+    local NEW_SSH_PORT='' ADOPT_SSH_PORT=false
     check_root
     load_config || return 1
+    local SSH_HELPER="${SSH_PORT_HELPER:-$DEFAULT_SSH_HELPER}"
     if [[ "$ACTION" == apply && -f /etc/inition/firewall.conf ]]; then
         local saved_retired
         saved_retired=$( (source /etc/inition/firewall.conf && printf '%s\n' "${RETIRED_SSH_PORTS[@]}") ) || return 1
         if [[ -n "$saved_retired" ]]; then mapfile -t RETIRED_SSH_PORTS <<< "$saved_retired"; fi
     fi
     case "$ACTION" in
-        help) return 0 ;;
         confirm) detect_ssh_port && confirm_firewall; return ;;
         restore-owned) restore_owned "$RESTORE_FAMILY" "$RESTORE_FILE"; return ;;
         rollback) rollback_iptables; return ;;
@@ -933,3 +1981,9 @@ main() {
     show_status
     return 0
 }
+
+if [[ ${1:-} == --boot-firewall ]]; then ACTION=boot; shift; fi
+parse_args "$@" || exit $?
+if [[ "$DRY_RUN" == true ]]; then LOG_FILE=/dev/null; fi
+main
+exit $?

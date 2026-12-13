@@ -22,5 +22,5 @@ main
 exit $?
 '''
 base = base.replace('Docker兼容版 v2.0', '安全事务版 v2.1')
-(project_dir / 'inition.sh').write_text(base)
+(project_dir.parent / 'runtime' / 'inition.sh').write_text(base)
 print('assembled', len(base.splitlines()), 'lines')

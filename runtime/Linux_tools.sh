@@ -1,9 +1,16 @@
 #!/bin/bash
 # Safe network/SSH tools for systemd + netplan (including Ubuntu 26.04).
 set -euo pipefail
-WORK=/root/inition-work
-SSH_STATE=/var/lib/inition/ssh-pending
+case "${1:---help}" in
+    --help|-h)
+        echo '用法：sudo ./inition network --stage-ssh-port PORT | --confirm-ssh | --rollback-ssh | --add-ip NIC IP/CIDR | --del-ip NIC IP/CIDR | --gateway NIC IPv4 | --hostname NAME'
+        exit 0
+        ;;
+esac
+
 SCRIPT=$(readlink -f "$0")
+INITION_SCRIPT="${SCRIPT%/*}/inition.sh"
+SSH_STATE=/var/lib/inition/ssh-pending
 require_root() { [[ $EUID == 0 ]] || { echo 'root required' >&2; exit 1; }; }
 require_root
 
@@ -181,7 +188,7 @@ done
 systemctl daemon-reload
 if [[ '$socket' == true ]]; then systemctl restart ssh.socket; fi
 systemctl restart ssh.service
-if [[ -f /var/lib/inition/pending ]]; then bash '$WORK/inition.sh' --rollback-firewall; fi
+if [[ -f /var/lib/inition/pending ]]; then bash $(printf '%q' "$INITION_SCRIPT") --rollback-firewall; fi
 rm -f '$SSH_STATE'
 EOF
     chmod 700 "$dir/rollback.sh"
@@ -192,7 +199,7 @@ EOF
     printf 'SSH_PORTS=(' > "$dir/firewall.conf"
     tr '\n' ' ' < "$dir/ports" >> "$dir/firewall.conf"
     printf ')\n' >> "$dir/firewall.conf"
-    if ! bash "$WORK/inition.sh" --non-interactive --config "$dir/firewall.conf" --modules firewall; then
+    if ! bash "$INITION_SCRIPT" --non-interactive --config "$dir/firewall.conf" --modules firewall; then
         bash "$dir/rollback.sh"; return 1
     fi
     while read -r p; do
@@ -221,7 +228,7 @@ confirm_ssh() {
     [[ -f "$SSH_STATE" ]] || return 1
     local dir
     dir=$(cat "$SSH_STATE")
-    bash "$WORK/inition.sh" --confirm-firewall
+    bash "$INITION_SCRIPT" --confirm-firewall
     rm -f "$SSH_STATE"
     systemctl stop "$(cat "$dir/unit").timer"
     echo 'SSH migration confirmed; old ports deliberately retained. Remove old ports only as a separate audited operation.'
@@ -288,6 +295,5 @@ case "${1:---help}" in
     --del-ip) netplan_edit del-ip "${2:?interface}" "${3:?IP/CIDR}" ;;
     --gateway) netplan_edit gateway "${2:?interface}" "${3:?IPv4 gateway}" ;;
     --hostname) hostnamectl set-hostname "${2:?hostname}" ;;
-    --help) echo 'Usage: Linux_tools.sh --stage-ssh-port PORT | --confirm-ssh | --rollback-ssh | --add-ip NIC IP/CIDR | --del-ip NIC IP/CIDR | --gateway NIC IPv4 | --hostname NAME' ;;
     *) echo 'Unknown operation' >&2; exit 2 ;;
 esac
